@@ -28,7 +28,7 @@ jobs:
             build-essential bc bison flex libssl-dev xz-utils curl ca-certificates
 
       - name: fetch aarch64 gcc 5.5.0 nolibc toolchain
-        run: ./scripts/fetch-toolchain.sh
+        run: bash scripts/fetch-toolchain.sh
 
       - name: show toolchain
         run: |
@@ -36,7 +36,7 @@ jobs:
           ls -l .toolchain/hostlibs/usr/lib/x86_64-linux-gnu/
 
       - name: build Image + dtbs
-        run: ./scripts/build-kernel.sh Image dtbs
+        run: bash scripts/build-kernel.sh Image dtbs
 
       - name: build identity (compare with the board's uname -a)
         run: |
