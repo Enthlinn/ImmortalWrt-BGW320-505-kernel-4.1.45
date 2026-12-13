@@ -1,0 +1,74 @@
+# /lib/preinit/80_mount_root -- task-72 (v12)
+# Replaces the upstream 80_mount_root (fstools mount_root).
+#
+# Why: fstools needs a rootfs_data volume (GPT type / mtd / fit / loop); the
+# vendor GPT has no such partition, so on this box fstools would silently
+# degrade to a volatile tmpfs overlay ("no usable overlay filesystem found").
+# /lib/bgw-overlay.sh builds the overlay on p14 (ext4 /data, per-slot upper)
+# and does the standard pivot; see that file for the design.
+
+missing_lines() {
+	local file1 file2 line
+	file1="$1"
+	file2="$2"
+	oIFS="$IFS"
+	IFS=":"
+	{
+		while read line; do
+			set -- $line
+			grep -q "^$1:" "$file2" || echo "$line"
+		done
+	} < "$file1"
+	IFS="$oIFS"
+}
+
+# Rootfs mount options can be passed on the kernel cmdline as options prefixed
+# with "rootfs_mount_options." (upstream helper, same behavior).
+compose_rootfs_mount_options() {
+	local mount_options=""
+	local opt
+	for opt in $(cat /proc/cmdline 2>/dev/null); do
+		case "$opt" in
+		rootfs_mount_options.*)
+			opt=$(echo "$opt" | cut -d. -f2-)
+			mount_options="$mount_options $opt"
+			;;
+		esac
+	done
+	echo "$mount_options"
+}
+
+do_mount_root() {
+	/lib/bgw-overlay.sh start $(compose_rootfs_mount_options)
+	boot_run_hook preinit_mount_root
+	# ---- sysupgrade config restore ------------------------------------
+	# Upstream block, extended for the v12 layout: /lib/upgrade/platform.sh
+	# (platform_copy_config) parks the backup tar on p14 during stage2.
+	# The pivot moves the old tmpfs /tmp into the new root, so the backing
+	# mount's real path is /tmp/.bgw-p14 both pre- and post-pivot.
+	# The parked copy is removed after restore so it cannot replay every boot.
+	local t=""
+	[ -f /sysupgrade.tgz ] && t=/sysupgrade.tgz
+	[ -z "$t" ] && [ -f /tmp/sysupgrade.tar ] && t=/tmp/sysupgrade.tar
+	[ -z "$t" ] && [ -f /tmp/.bgw-p14/sysupgrade.tar ] && t=/tmp/.bgw-p14/sysupgrade.tar
+	[ -n "$t" ] && {
+		echo "- config restore -"
+		cp /etc/passwd /etc/group /etc/shadow /tmp
+		cd /
+		if [ "$t" = "/sysupgrade.tgz" ]; then
+			tar xzf /sysupgrade.tgz
+			rm -f /sysupgrade.tgz
+		else
+			tar xf "$t"
+			rm -f "$t"
+		fi
+		missing_lines /tmp/passwd /etc/passwd >> /etc/passwd
+		missing_lines /tmp/group /etc/group >> /etc/group
+		missing_lines /tmp/shadow /etc/shadow >> /etc/shadow
+		rm /tmp/passwd /tmp/group /tmp/shadow
+		# Prevent configuration corruption on a power loss
+		sync
+	}
+}
+
+[ "$INITRAMFS" = "1" ] || boot_hook_add preinit_main do_mount_root

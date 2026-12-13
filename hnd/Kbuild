@@ -1,0 +1,451 @@
+# Minimal out-of-tree Kbuild for porting HND 17.10.188.6401 (r808804) host dhd
+# to the vendor 4.1.45 arm64 kernel.  All sources are *copies* under src/.
+#
+#   DHD_STAGE=A  : plain BCA PCIe full-dongle router
+#                  (no WMF / NBUFF / BLOG / WFD / Runner / cfg80211)
+#   DHD_STAGE=B  : + data plane, modelled on the vendor 4.1.51 dhd.ko of this
+#                  board family.  Ships NBUFF/BPM (+WMF).  BLOG, WFD and Runner
+#                  are implemented but default to 0 - the impl87 sources are
+#                  written against the *4.19* blog.h/wfd_dev.h, which this
+#                  4.1.45 kernel predates; see hnd17-stageB-report.md §5.
+#                  No DSLCPE (that variant swaps dhd_linux.c for
+#                  dhd_linux_dslcpe.c and is xDSL-CPE only).
+#   DHD_STAGE=C  : + cfg80211/nl80211 (what hostapd needs)
+#   DHD_STAGE=BC : both B and C
+
+obj-m += dhd.o
+
+SDK ?= /home/enthlinn/bgw-cfe/work/sdk-build-41
+DHD_STAGE ?= A
+
+# ---------------------------------------------------------------------------
+# Common source list: impl87 sys/src/dhd_router.mk DHDFILES_SRC
+# ---------------------------------------------------------------------------
+dhd-y := \
+	src/shared/aiutils.o \
+	src/shared/bcmevent.o \
+	src/shared/bcm_l2_filter.o \
+	src/shared/bcmotp.o \
+	src/shared/bcmsrom.o \
+	src/shared/bcmutils.o \
+	src/shared/bcmxtlv.o \
+	src/shared/hnd_pktq.o \
+	src/shared/hnd_pktpool.o \
+	src/shared/hndpmu.o \
+	src/shared/sbutils.o \
+	src/shared/siutils.o \
+	src/shared/pcie_core.o \
+	src/shared/bcm_psta.o \
+	src/shared/bcmwifi/src/bcmwifi_channels.o \
+	src/shared/linux_osl.o \
+	src/shared/linux_pkt.o \
+	src/shared/nvram_ext.o \
+	src/dhd_sys/dhd_common.o \
+	src/dhd_sys/dhd_custom_gpio.o \
+	src/dhd_sys/dhd_ip.o \
+	src/dhd_sys/dhd_linux.o \
+	src/dhd_sys/dhd_linux_platdev.o \
+	src/dhd_sys/dhd_linux_sched.o \
+	src/dhd_sys/dhd_linux_wq.o \
+	src/dhd_sys/dhd_ife.o \
+	src/dhd_sys/dhd_macdbg.o \
+	src/dhd_sys/dhd_msgbuf.o \
+	src/dhd_sys/dhd_flowring.o \
+	src/dhd_sys/dhd_pcie.o \
+	src/dhd_sys/dhd_pcie_linux.o \
+	src/dhd_sys/dhd_l2_filter.o \
+	src/dhd_sys/dhd_psta.o \
+	src/dhd_sys/dhd_wet.o \
+	src/dhd_sys/dhd_srommap.o \
+	src/compat/dhd17_port_compat.o \
+	src/wl_sys/wl_core.o \
+	src/wl_sys/wldev_common.o
+
+# ---------------------------------------------------------------------------
+# Include paths (flattened impl87 layout)
+# ---------------------------------------------------------------------------
+DHD_INC := \
+	-I$(src)/src/include \
+	-I$(src)/src/proto \
+	-I$(src)/src/wlioctl \
+	-I$(src)/src/shared \
+	-I$(src)/src/shared/bcmwifi/include \
+	-I$(src)/src/dhd_sys \
+	-I$(src)/src/wl_sys \
+	-I$(src)/src/dongle_include \
+	-I$(src)/src/math_include \
+	-I$(src)/src/bcmcrypto_include \
+	-I$(src)/src/glue
+
+# ---------------------------------------------------------------------------
+# Feature flags
+# ---------------------------------------------------------------------------
+DHD_DEFS := \
+	-DLINUX -DBCMDRIVER -DBCMDONGLEHOST \
+	-DBCMPCIE -DPCIE_FULL_DONGLE \
+	-DBCM_ROUTER_DHD \
+	-DDHD_DEBUG -DSHOW_EVENTS -DSHOW_LOGTRACE \
+	-DDHD_UNICAST_DHCP -DDHD_L2_FILTER -DQOS_MAP_SET \
+	-DDHD_PSTA -DDHD_WET -DDHD_MCAST_REGEN -DDHD_IFE \
+	-DBCM_HOST_MEM_SCB -DDMA_HOST_BUFFER_LEN=0x80000 \
+	-DCUSTOM_DPC_PRIO_SETTING=-1 \
+	-DBCMCRYPTO_COMPONENT \
+	-DBRCM_DHD_IFNAME=wl \
+	'-DEXTFDIMGPATH="/etc/wlan/dhd"' \
+	-DDSL_LINUX_VERSION_CODE=328196 \
+	'-DDSLCPE_WLAN_VERSION="17.10.188.6401"'
+
+# Optional switch: vendor HND-router AP netdev ops.  The vendor builds
+# BCA_HNDROUTER + DHDAP for this board family; Stage A/B/BC default to off so
+# their netdev behaviour stays identical to the board-validated A/C builds.
+#   make DHD_DHDAP=1        -> dhd-stageBC-dhdap.ko (also used by stageB alone)
+DHD_DHDAP ?= 0
+ifeq ($(DHD_DHDAP),1)
+DHD_DEFS += -DDHDAP
+endif
+
+# Board-provided identity (per-unit MAC / boardtype): see
+# src/compat/dhd17_port_boardmac.c and hnd17-stageB-report.md SS7.9.  Enabled by
+# default; set DHD_PORT_BOARD_MAC=0 to reproduce the pre-MAC builds byte for byte.
+DHD_PORT_BOARD_MAC ?= 1
+# EXPERIMENTAL / DO-NOT-USE (default 0 = a-only behaviour).
+#
+# Programming the dongle's cur_etheraddr from kernel context deadlocks on this
+# board in *every* entry we tried (attach path, 200 ms delayed work, dhd_open):
+# dhd_os_proto_block() cannot complete while dhd's own up/attach transaction is
+# in flight (task spins, state R), see hnd17-stageB-report.md SS7.9.6.  The
+# dongle MAC is therefore programmed from userspace, after the netdev is up:
+#     wl -i wlN cur_etheraddr 20:78:52:c9:7d:3x
+# Kept only so the experiment can be reproduced; 1 = build the open-mac code.
+DHD_BOARDMAC_SET_DONGLE ?= 0
+ifeq ($(DHD_PORT_BOARD_MAC),1)
+DHD_DEFS += -DDHD17_PORT_BOARD_MAC
+dhd-y    += src/compat/dhd17_port_boardmac.o
+ifeq ($(DHD_BOARDMAC_SET_DONGLE),1)
+DHD_DEFS += -DDHD17_BOARDMAC_SET_DONGLE
+endif
+# 1 = the old synchronous iovar inside dhd_register_if(); it HANGS on this board
+# (dhd_os_proto_block spins in the attach context) - keep 0 unless reproducing.
+DHD_BOARDMAC_SYNC_IOVAR ?= 0
+ifeq ($(DHD_BOARDMAC_SYNC_IOVAR),1)
+DHD_DEFS += -DDHD17_BOARDMAC_SYNC_IOVAR
+endif
+endif
+
+# BCMHWA: host side of the dongle's HWA (hardware acceleration) RXPOST iDMA
+# path.  Evidence that this board's vendor module has it: the vendor 4.1.51
+# dhd.ko exports dhd_hwa_event, dhd_prot_process_hwa_event,
+# dhd_prot_set_hwa_attributes and dhd_prot_set_hwa_caps, all of which impl87
+# compiles only under BCMHWA.  Without it the host posts RXPOST entries but
+# never sets the HWA ring attributes nor rings the HWA_RXPOST doorbell
+# (dhd_prot_rxpost_upd), which matches the board log:
+#   HWA1b RxFILL: need_post<0> aval<0>, rxbuffers RD<0> WR<0>
+#   HWA1a RxPOST: wi_cnt<0>, host "RxPost Ring space not available"
+DHD_HWA ?= 0
+ifeq ($(DHD_HWA),1)
+DHD_DEFS += -DBCMHWA
+endif
+
+# --- TX-side generation-gap experiments (see hnd17-stageB-report.md SS7.8) ---
+# DHD_DHDHDR=1: compile the host-assisted LLCSNAP ("SFH") TX path
+#   (dhd.h:2007 DHDHDR_SUPPORT, dhd_pcie.c:7929-7933, dhd_msgbuf.c:6895-6930).
+#   dhdhdr_support is then taken from the *dongle's* pcie_ipc->flags
+#   (PCIE_IPC_FLAGS_DHDHDR, bcmpcie.h:202) and dmesg prints
+#   "Feature : SFH Insertion <0|1>" - that line is the answer to "does the
+#   firmware want host-built sub-frame headers?".
+DHD_DHDHDR ?= 0
+ifeq ($(DHD_DHDHDR),1)
+DHD_DEFS += -DBCM_DHDHDR
+endif
+
+# DHD_APBW=1: AP bandwidth override for the crippled vendor hostapd, see
+# hnd17-stageB-report.md SS7.10.  The board's hostapd 2.7 build does not know
+# ieee80211n/ac/ax or vht_oper_chwidth/he_oper_chwidth, so it starts the AP with
+# NL80211_CMD_START_AP and *no* width attribute; cfg80211 then gives
+# wl_cfg80211_start_ap() a 20 MHz chandef and the driver programs a 20 MHz
+# chanspec even though the dongle has 36/160, 100/160, 149/80.
+# Module parameter (empty by default = feature off, behaviour unchanged):
+#     dhd_ap_chanspec=wl0:0xe832,wl1:0xe872,wl2:0x1006
+#     dhd_ap_chanspec=0xe832            (all AP interfaces)
+#     dhd_ap_bw_strip_ie=0|1|2          (0 = off; 1 = drop HT/VHT/HE Operation
+#                                        vndr IEs; 2 = also their Capabilities)
+DHD_APBW ?= 0
+ifeq ($(DHD_APBW),1)
+DHD_DEFS += -DDHD17_PORT_APBW
+dhd-y    += src/compat/dhd17_port_apbw.o
+endif
+
+# DHD_BGWC=1: country downlink (bgw_country module parameter), see
+# src/compat/dhd17_port_bgwc.h.  Without it the dhd keeps whatever country the
+# dongle firmware booted with, because this kernel has no
+# CONFIG_CFG80211_INTERNAL_REGDB and no CRDA, so cfg80211 never applies the
+# hostapd country_code to the wiphy and never calls the driver's reg_notifier.
+# With it, /lib/netifd/wireless.uc passes uci "country" as
+#     bgw_country=wl0:CN,wl1:CN,wl2:CN   (or a bare "CN")
+# and wl_cfg80211_start_ap() programs the dongle "country" iovar (logging
+# "bgw-country: ..."), the reg_notifier is registered so cfg80211-initiated
+# country changes are also forwarded, and the beacon IEs relevant to 802.11k
+# (Extended Capabilities / RM Enabled Capabilities) are logged.
+DHD_BGWC ?= 0
+ifeq ($(DHD_BGWC),1)
+DHD_DEFS += -DDHD17_PORT_BGWC
+dhd-y    += src/compat/dhd17_port_bgwc.o
+endif
+# DHD17_NO_HWA_TXCPL=1: advertise/use everything HWA except iDMA TxCpl.
+DHD17_NO_HWA_TXCPL ?= 0
+ifeq ($(DHD17_NO_HWA_TXCPL),1)
+DHD_DEFS += -DDHD17_NO_HWA_TXCPL
+endif
+# DHD17_NO_HWA_RXCPL=1: advertise/use everything HWA except iDMA RxCpl.
+#   The RxCpl ring read index then goes through the classic path
+#   (dhd_prot_upd_read_idx(): DMA index array / ring-state memory + mb
+#   doorbell) instead of the HWA RxCpl doorbell.  RXPOST iDMA is NOT touched:
+#   it is what makes the dongle's HWA consume posted buffers at all.
+#   Rationale: dongle 17.10.77.15 (r776185) is IPC rev 0x81, this host is
+#   0x85; the RxCpl iDMA doorbell encodes (ring->id - 3) in bits 8..15 and
+#   rings an HWA ring context the old firmware may not maintain.
+#   See work/dhd-hwa-rxpost-analysis.md.
+DHD17_NO_HWA_RXCPL ?= 0
+ifeq ($(DHD17_NO_HWA_RXCPL),1)
+DHD_DEFS += -DDHD17_NO_HWA_RXCPL
+endif
+# DHD17_HCAP_RXPOST_ONLY=1: advertise only the RXPOST iDMA HWA bit.
+DHD17_HCAP_RXPOST_ONLY ?= 0
+ifeq ($(DHD17_HCAP_RXPOST_ONLY),1)
+DHD_DEFS += -DDHD17_HCAP_RXPOST_ONLY
+endif
+# DHD17_IPC_DIAG=1: one DHD_ERROR line with rev/flags/dcap1/dcap2/hcap1/hwa_caps.
+DHD17_IPC_DIAG ?= 0
+ifeq ($(DHD17_IPC_DIAG),1)
+DHD_DEFS += -DDHD17_IPC_DIAG
+endif
+# DHD17_RX_GUARD=0: disable the RX data-pointer / completion-length sanity net.
+#   Default ON: an overwritten FkBuff header or an out-of-range RxCompletion
+#   otherwise dereferences a wild PKTDATA() in softirq context and panics the
+#   box (panic_on_oops=1).  The guard drops the packet and dumps the FKB header
+#   plus the raw work item, see work/dhd-rx-crash-analysis.md.
+DHD17_RX_GUARD ?= 1
+ifeq ($(DHD17_RX_GUARD),1)
+DHD_DEFS += -DDHD17_RX_GUARD
+endif
+# DHD17_RX_HIST=<n>: size of the "recently completed pktbuf" ring used by the
+#   RX guard to report whether a buffer was seen twice (0 = disable).
+DHD17_RX_HIST ?= 64
+ifneq ($(DHD17_RX_HIST),)
+DHD_DEFS += -DDHD17_RX_HIST=$(DHD17_RX_HIST)
+endif
+# DHD17_TXCPL_GUARD=1: refuse to free a TX completion packet whose pktid maps
+#   back to something that is neither a tagged FKB nor a plausible kernel
+#   pointer (that is what turns a stale/duplicate completion into
+#   "linux_pktfree+0x28, fault at 0x101").  Prints the work item instead.
+DHD17_TXCPL_GUARD ?= 0
+ifeq ($(DHD17_TXCPL_GUARD),1)
+DHD_DEFS += -DDHD17_TXCPL_GUARD
+endif
+# DHD17_NO_BPM_DATABUF=1: do not take RX data buffers from the 4.1 BPM pool.
+#   dhd_msgbuf.c then falls through to PKTGET()/osl_pktget(), i.e. the same
+#   allocation path the vendor 4.1.51 dhd.ko uses on this board.  This removes
+#   the whole "BPM element == FKB base vs data pointer" class of bugs (the
+#   +0x140 ringfix is dead code in this build) and it also removes the
+#   FKB->skb recycle hook (fkb->recycle_hook is only set on the BPM path), so
+#   gbpm_recycle_pNBuff() can no longer hand a struct sk_buff to gbpm_free_buf().
+#   Mutually exclusive with ringfix by construction: the BPM branch never runs.
+DHD17_NO_BPM_DATABUF ?= 0
+ifeq ($(DHD17_NO_BPM_DATABUF),1)
+DHD_DEFS += -DDHD17_NO_BPM_DATABUF
+endif
+# DHD17_FKB_AUDIT=1: FORENSIC BUILD.  Non-fatal "dhd17_fkb_audit:" traces for the
+#   FKB<->skb double view: (1) recycle hook entered with a struct sk_buff
+#   (net/core/skbuff.c skb_free_head() passes the skb, nbuff.c passes the FKB),
+#   (2) an xlated skb whose skb->head no longer describes the FKB it came from,
+#   (3) nbuff_pktfree()'s skb branch receiving FKB-shaped memory.  First 8 of
+#   each, then quiet.  Does not panic.
+DHD17_FKB_AUDIT ?= 0
+ifeq ($(DHD17_FKB_AUDIT),1)
+DHD_DEFS += -DDHD17_FKB_AUDIT
+endif
+# DHD17_PKTID_MAP=1: FORENSIC BUILD ONLY.  Keeps the real pktid map instead of
+#   "pktptr low 32 bits as pktid" (dhd_msgbuf.c "#undef DHD_PCIE_PKTID"), so an
+#   unknown/duplicate pktid is detectable; pktid becomes an index, costs a map
+#   lookup per packet.
+DHD17_PKTID_MAP ?= 0
+ifeq ($(DHD17_PKTID_MAP),1)
+DHD_DEFS += -DDHD17_PKTID_MAP
+endif
+# DHD17_PKTID_AUDIT=1: re-enable the pktid audit on routers (needs PKTID_MAP).
+#   Prints "ERROR: <fn> Host PktId Audit: PktId<N> alloc duplicate / free
+#   duplicate / invalid / is not allocated" (non-fatal: ASSERT() is a no-op).
+DHD17_PKTID_AUDIT ?= 0
+ifeq ($(DHD17_PKTID_AUDIT),1)
+DHD_DEFS += -DDHD17_PKTID_AUDIT
+endif
+# DHD17_TXPOST_MAX=<n>: override H2DRING_TXPOST_MAX_ITEM (item count per txpost
+#   ring; native driver of this board uses 2560, our default 1024).
+DHD17_TXPOST_MAX ?=
+ifneq ($(DHD17_TXPOST_MAX),)
+DHD_DEFS += -DDHD17_TXPOST_MAX_ITEM=$(DHD17_TXPOST_MAX)
+endif
+# DHD17_FORCE_HCAP=0x........: force the final advertised hcap1 value.
+DHD17_FORCE_HCAP ?=
+ifneq ($(DHD17_FORCE_HCAP),)
+DHD_DEFS += -DDHD17_FORCE_HCAP=$(DHD17_FORCE_HCAP)
+endif
+# DHD_IPC_REV=<n>: value of PCIE_IPC_VERSION this host advertises in hcap1[7:0]
+#   (src/proto/bcmpcie.h:160-170, override hook already provided upstream).
+#   The driver that actually works on this board (vendor 4.1.51 dhd.ko) shows
+#   "Host advertized capabilities<0x0f860281>" -> it advertises rev 0x81, while
+#   impl87 defaults to 0x85 ("0x85 : IOCTL REQ PKTBUFSZ support for large size
+#   2560 Bytes", see the revision history in bcmpcie.h).  Empty = upstream default.
+DHD_IPC_REV ?=
+ifneq ($(DHD_IPC_REV),)
+DHD_DEFS += -DPCIE_IPC_VERSION=$(DHD_IPC_REV) -DDHD17_USER_IPC_REV
+endif
+
+ifneq ($(filter C BC,$(DHD_STAGE)),)
+# nl80211/cfg80211 build: what hostapd needs
+DHD_DEFS += \
+	-DROUTER_CFG -DWL_CFG80211 -DUSE_CFG80211 -DWL_HAPD_WDS \
+	-DWL_DRV_AVOID_SCANCACHE -DWL_RATELINKMEM -DWLP2P \
+	-DSUPPORT_SOFTAP_WPAWPA2_MIXED -DMFP -DWLFBT -DWL11U -DWL_DPP \
+	-DWL_SPP_AMSDU -DWL_VENDOR_EXT_SUPPORT -DWL_SAE -DWL_CFG80211_STRICT
+dhd-y += \
+	src/dhd_sys/dhd_cfg80211.o \
+	src/dhd_sys/dhd_cfg_vendor.o \
+	src/wl_sys/wl_cfg80211.o \
+	src/wl_sys/wl_cfgp2p.o \
+	src/wl_sys/wl_cfgvendor.o \
+	src/wl_sys/wl_cfgvendor_common.o \
+	src/wl_sys/wl_feature.o \
+	src/wl_sys/wl_linux_mon.o
+endif
+
+ifneq ($(filter B BC,$(DHD_STAGE)),)
+# ---------------------------------------------------------------------------
+# Stage B : data plane envelope of the vendor dhd.ko for this board family.
+#
+# Reference: the vendor 4.1.51 dhd.ko of this board family (17.10.77.15) links
+# dhd_nbuff_*, dhd_blog_*, dhd_fkb_pool_*, dhd_wfd_*, dhd_wmf_*, dhd_runner_*,
+# dhd_spdsvc_* and leaves emfc_*/igsc_* to emf.ko/igs.ko.  It has no
+# dhd_pktfwd_*/dhd_pktc_*/dhd_awl_* symbols, so PKTC/CPEPKTC/ARCHER stay off.
+#
+# The components are layered because each depends on a different generation of
+# the *kernel's* BLOG/WFD headers:
+#   NBUFF  - needs only <linux/nbuff.h>, present and compatible in 4.1.45
+#   WMF    - needs emf/igs headers (shipped in src/emf_include) + 4.1 blog.h
+#   BLOG   - impl87 dhd_blog.c needs the 4.19 blog.h (BlogFlushParams_t,
+#            blog_notify_async_wait, blogRnr_t.flow_prio/llcsnap_flag); the
+#            4.1.45 SDK blog.h predates all of it.
+#   WFD    - impl87 dhd_wfd.c needs the 4.19 wfd_dev.h (wfd_bind with
+#            pktlist_context, wfd_dev_by_id_get, WFD_NOT_SUPPORTED).
+#   RUNNER - needs rdpa_api/rdpa_dhd_helper/rdd headers, all present, but is
+#            itself written against the 4.19 rdpa API.
+# Set these to 1 as the corresponding kernel headers get back-ported.
+DHD_B_NBUFF  ?= 1
+DHD_B_WMF    ?= 1
+DHD_B_BLOG   ?= 0
+DHD_B_WFD    ?= 0
+DHD_B_RUNNER ?= 0
+
+# No -DDSLCPE: that variant swaps dhd_linux.c for dhd_linux_dslcpe.c and pulls
+# DSL-only emf/igs unions needing <proto/bcmip.h>'s struct inv6_addr, which the
+# impl87 proto header does not define.  This board is a BCA router.
+# BCA_HNDROUTER: matches the kernel's CONFIG_BCM_HNDROUTER=1.  It selects the
+# HND-router variants inside dhd (and, e.g., drops the GMAC3/WOFA station
+# bookkeeping whose definitions the impl87 drop no longer carries).
+DHD_DEFS += -DBCA_HNDROUTER -DBCM_GMAC3 -DBCM_NO_WOFA -DPRIO_LOC_NFMARK=16
+# <linux/nbuff.h> (kernel side) includes <bcm_pkt_lengths.h> and <bcm_pkt_lengths.h>
+# lives in the SDK's shared include dir; the in-tree kernel build has it on the
+# command line, an out-of-tree module has to add it explicitly.
+DHD_INC  += -I$(src)/src/compat \
+            -I$(SDK)/shared/opensource/include/bcm963xx \
+            -I$(SDK)/bcmdrivers/opensource/include/bcm963xx
+
+ifeq ($(DHD_B_NBUFF),1)
+DHD_DEFS += -DBCM_NBUFF -DBCM_NBUFF_PKT
+dhd-y    += src/glue/dhd_nbuff.o
+endif
+ifeq ($(DHD_B_WMF),1)
+DHD_DEFS += -DDHD_WMF -DDHD_IGMP_UCQUERY -DDHD_UCAST_UPNP
+DHD_INC  += -I$(src)/src/emf_include
+dhd-y    += src/dhd_sys/dhd_wmf_linux.o
+endif
+ifeq ($(DHD_B_BLOG),1)
+# BCM_NBUFF_WLMCAST is what the vendor derives from CONFIG_BLOG: it switches
+# dhd to the WMF "forward_fn" variant, calls dhd_nbuff_attach() (FKB clone pool
+# + pkttag pool init) and makes dhd_nbuff_free() understand clone-tagged FKBs.
+DHD_DEFS += -DBCM_BLOG -DBCM_DHDHDR -DBCM_NBUFF_WLMCAST -DDHD17_PORT_WLMCAST_HOOKS
+DHD_INC  += -I$(SDK)/shared/opensource/include/bcm963xx \
+            -I$(SDK)/bcmdrivers/broadcom/include/bcm963xx \
+            -I$(SDK)/bcmdrivers/broadcom/net/wl/shared/impl1
+dhd-y    += src/glue/dhd_blog.o src/compat/blog419_shim.o
+endif
+ifeq ($(DHD_B_WFD),1)
+DHD_DEFS += -DBCM_WFD
+dhd-y    += src/glue/dhd_wfd.o
+endif
+ifeq ($(DHD_B_RUNNER),1)
+DHD_DEFS += -DBCM_DHD_RUNNER
+# A-54: rdpa/RDD/bdmf headers must be compiled with exactly the platform macro
+# set rdpa.ko itself was built with (see rdp_flags.txt).  Applied to
+# dhd_runner.o (and the ABI check object) only, so the rest of dhd keeps
+# building against src/include.
+#   XRDP            selects the Wi-Fi logical-port branch of enum rdpa_if and
+#                   the RDD register map; without it the header fails and every
+#                   rdpa_if value would be shifted w.r.t. the running rdpa.ko.
+#   CONFIG_DHD_RUNNER  makes rdpa_api.h pull in rdpa_dhd_helper.h + the
+#                   rdpa_ag_dhd_helper.h inline attr setters.
+#   BCM6858         selects the RDD register/memory map structs.
+# A-54: dhd_runner.c is the 4.1.51-era vendor file; it needs the rdpa public
+# headers whose ABI matches the running rdpa.ko (the A-16 work established
+# that set).  Point the runner object at that header tree only - the rest of
+# dhd keeps compiling against $(SDK).
+RNR_SDK ?= /home/enthlinn/bgw-cfe/work/rnr-port/build/a16o/sdk
+RNR_RDP_DEFS := -DBCM6858 -DBCM6858_B0 -DXRDP -DEPON -DCONFIG_BCM_TCONT \
+                -D_BYTE_ORDER_LITTLE_ENDIAN_ -DFIRMWARE_LITTLE_ENDIAN \
+                -DXRDP_BBH_PER_LAN_PORT -DCONFIG_DHD_RUNNER -DCONFIG_WLAN_MCAST
+RNR_RDP_INC  := -I$(RNR_SDK)/rdp/drivers/rdpa_gpl/include \
+                -I$(RNR_SDK)/rdp/drivers/rdpa_gpl/include/autogen \
+                -I$(SDK)/bcmdrivers/opensource/char/rdpa_mw/impl1 \
+                -I$(SDK)/rdp/projects/PON_6858/target/bdmf/framework \
+                -I$(SDK)/rdp/projects/PON_6858/target/bdmf/system \
+                -I$(SDK)/rdp/projects/PON_6858/target/bdmf/system/linux \
+                -I$(SDK)/rdp/projects/PON_6858/target/bdmf/system/linux/ce \
+                -I$(RNR_SDK)/rdp/projects/PON_6858/target/rdd \
+                -I$(SDK)/rdp/projects/PON_6858/target/rdp_subsystem \
+                -I$(SDK)/rdp/projects/PON_6858/target/rdpa \
+                -I$(SDK)/rdp/projects/PON_6858/drivers/rdd
+CFLAGS_dhd_runner.o += $(RNR_RDP_DEFS) $(RNR_RDP_INC)
+dhd-y    += src/glue/dhd_runner.o
+# Compile-time ABI assertions between dhd_runner.c and the 4.1 rdpa headers
+# (struct sizes/offsets + attr-id namespace); see the file header.
+CFLAGS_dhd17_runner_abi.o += $(RNR_RDP_DEFS) $(RNR_RDP_INC)
+dhd-y    += src/compat/dhd17_runner_abi.o
+# A-54b: definitions for the runner knobs/diagnostics that the glue references
+# but this tree does not otherwise provide; inert on the passive path.
+dhd-y    += src/compat/dhd17_runner_support.o
+# A-54b: knobs/diagnostics the runner glue expects from the rest of the port.
+dhd-y    += src/compat/dhd17_runner_support.o
+# A-54/A-55: passive runner build.  DHD_RNR_PASSIVE=1 (default) compiles the
+# glue in but skips every rdpa/wakeup/HWA side effect; the two steps differ only
+# in whether TX ring offload is advertised to the dongle:
+#   DHD_RNR_ADVERTISE_TXOFFL=0  a54 "attach only" (expected == classic baseline)
+#   DHD_RNR_ADVERTISE_TXOFFL=1  a55 the A-34 step (advertise txoffl)
+DHD_RNR_PASSIVE ?= 1
+DHD_RNR_ADVERTISE_TXOFFL ?= 0
+ifeq ($(DHD_RNR_PASSIVE),1)
+DHD_DEFS += -DBGW_RNR_PASSIVE=1
+
+
+endif	# NOTE: a53 baseline was built with this define active even for
+	# RUNNER=0, so keep the define unconditional to preserve identity.
+ifeq ($(DHD_RNR_ADVERTISE_TXOFFL),1)
+DHD_DEFS += -DBGW_RNR_ADVERTISE_TXOFFL=1
+endif
+endif
+endif
+
+# 4.19-era BPM entry point that the 4.1.45 kernel's <linux/gbpm.h> predates;
+# declared by a force-include so the upstream sources stay byte-identical.
+ccflags-y += -include $(src)/src/compat/dhd17_port_force_inc.h
+
+ccflags-y += $(DHD_DEFS) $(DHD_INC) -Wno-error

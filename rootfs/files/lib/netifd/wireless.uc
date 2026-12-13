@@ -1,0 +1,759 @@
+'use strict';
+
+// Custom wireless module for netifd (vendor hostapd v2.7 via glibc bridge).
+// Loaded by /lib/netifd/main.uc; exports hotplug, config_init, config_start, check_interfaces.
+// v2: multi-radio support, per-device pid scoping, psk/psk2/mixed encryption map,
+//     accepts wifi-device type 'bcmdhd' or 'mac80211' (LuCI frontend compatibility).
+// v3: uci htmode mapping (NOHT/HT20/HT40/VHT20/VHT40/VHT80 -> hostapd HT/VHT lines,
+//     wmm enabled for HT, automatic downgrade ladder VHT80->VHT40->HT20->NOHT on
+//     setup failure), 802.11r (FT-PSK) + 11k/11v (rrm/bss_transition) iface options.
+// v3.6 (2026-12-02): 11k/11v/WNM lines moved out of the "if (wpa)" block so they
+//     also apply to open APs; ieee80211k/ieee80211v aliases mapped to the vendor
+//     2.7 rrm_*/bss_transition names; uci country published to the dhd driver
+//     ("bgw_country" module param) so the dongle country iovar is really set.
+
+import { access, realpath, writefile, readfile } from 'fs';
+import * as uloop from 'uloop';
+import * as ubus from 'ubus';
+
+const HOSTAPD_LOADER = '/opt/wifi/glibc/lib/ld-linux.so.3';
+const HOSTAPD_LIBS = '/opt/wifi/glibc/lib';
+const HOSTAPD_BIN = '/opt/wifi/bin/hostapd.bin';
+const WL_BIN = '/opt/wifi/bin/wl';
+const PIDS_FILE = '/var/run/bgw-wifi-pids';
+
+let wireless = netifd.wireless = {
+	devices: {},
+	path: null,
+};
+
+try {
+	wireless.path = realpath(netifd.main_path + '/wireless');
+} catch (e) {
+	wireless.path = null;
+}
+
+function warn(msg) {
+	netifd.log(netifd.L_WARNING, 'wireless-bcmdhd: ' + msg + '\n');
+}
+
+function info(msg) {
+	netifd.log(netifd.L_INFO, 'wireless-bcmdhd: ' + msg + '\n');
+}
+
+function tobool(v) {
+	return v == '1' || v == 'on' || v === true || v == 'yes';
+}
+
+function conf_path(devname) {
+	return '/var/run/hostapd-' + devname + '.conf';
+}
+
+// Publish the uci country of one AP interface to the dhd driver.  The dongle
+// refuses "country" iovar writes while the BSS is up (wl prints "Not down"),
+// so wl_cfg80211_start_ap() reads this module parameter and programs the
+// dongle right before bringing the beacon up (dmesg: "bgw-country: ...").
+// One module parameter is shared by all dhd instances, hence the per-ifname
+// "wlN:CC" list.
+const DHD_COUNTRY_PARAM = '/sys/module/dhd/parameters/bgw_country';
+
+function bgw_country_publish(ifname, country) {
+	if (!country || length(country) != 2)
+		return;
+	let cur = '';
+	try {
+		cur = trim(readfile(DHD_COUNTRY_PARAM) ?? '');
+	} catch (e) {
+		cur = '';
+	}
+	let map = {};
+	for (let part in split(cur, ',')) {
+		let kv = split(trim(part), ':');
+		if (length(kv) == 2 && length(kv[0]))
+			map[kv[0]] = kv[1];
+	}
+	map[ifname] = country;
+	let out = [];
+	for (let k, v in map)
+		push(out, k + ':' + v);
+	let s = join(',', out);
+	system("printf '%s' '" + s + "' > " + DHD_COUNTRY_PARAM);
+	info('country: ' + ifname + '=' + country + ' bgw_country=' + s);
+}
+
+function find_hostapd_pids(pattern) {
+	// comm of the glibc interpreter is not hostapd; match full cmdline instead.
+	// When pattern is given, only match processes whose argv contains it
+	// (each hostapd instance is launched with its own conf path).
+	// The needle is split into two shell variables so the grep wrapper
+	// itself never contains the full needle and cannot self-match.
+	let needle = pattern ?? 'hostapd' + '.bin';
+	let ha = substr(needle, 0, int(length(needle) / 2));
+	let hb = substr(needle, int(length(needle) / 2));
+	system("ha='" + ha + "'; hb='" + hb + "'; pgrep -f \"$ha$hb\" > " + PIDS_FILE + ' 2>/dev/null');
+	let pids = [];
+	let data = null;
+	try {
+		data = readfile(PIDS_FILE);
+	} catch (e) {
+		data = null;
+	}
+	if (data) {
+		for (let tok in split(trim(data), /\s+/)) {
+			let p = int(tok);
+			if (p > 1)
+				push(pids, p);
+		}
+	}
+	return pids;
+}
+
+function kill_hostapd(dev) {
+	for (let pid in (dev.pids ?? []))
+		system('kill ' + pid + ' 2>/dev/null');
+	// scoped sweep: only instances bound to this device's conf
+	let rest = find_hostapd_pids(conf_path(dev.name));
+	for (let pid in rest)
+		system('kill ' + pid + ' 2>/dev/null');
+}
+
+function link_up(vif, up) {
+	let nets = vif.config.network;
+	if (!nets || !length(nets))
+		return;
+
+	let iface_obj = {
+		name: vif.name,
+		config: vif.config,
+		vlans: {},
+		stas: {},
+	};
+
+	netifd.device_set(vif.ifname, {
+		external: 2,
+		check_vlan: false,
+		isolate: false,
+		wireless: true,
+		wireless_ap: vif.config.mode == 'ap',
+	});
+
+	for (let net in nets) {
+		let bridge = netifd.interface_get_bridge(net, iface_obj);
+		if (!bridge) {
+			warn('no bridge resolved for network ' + net + ' (iface ' + vif.name + ')');
+			continue;
+		}
+		info('handle_link ' + vif.ifname + ' -> ' + bridge + ' up=' + up);
+		netifd.interface_handle_link({
+			name: net,
+			ifname: vif.ifname,
+			link_ext: true,
+			up,
+		});
+	}
+}
+
+
+function is5g_dev(dev) {
+	let c = dev.config;
+	return !(c.hwmode == 'g' || c.hwmode == 'b' || c.band == '2g' || dev.name == 'radio2');
+}
+
+function chanspec_for(dev, vif) {
+	let c = dev.config;
+	let is5g = is5g_dev(dev);
+	let chan = int(c.channel ?? 0);
+	if (!chan || chan < 1)
+		return null;
+	let ht = c.htmode ?? '';
+	if (!is5g) {
+		// 2.4 GHz: only 20/40 MHz exist; 40 MHz needs a control sideband.
+		// 'l' is what the old S15 pin used for wl2 (6l -> 0x1808).
+		if (ht == 'HT40' || ht == 'VHT40' || ht == 'HE40')
+			return chan + 'l';
+		return '' + chan;          // 20 MHz
+	}
+	if (ht == 'HT20' || ht == 'NOHT' || ht == 'VHT20' || ht == 'HE20')
+		return '' + chan;          // 20 MHz
+	if (ht == 'HT40' || ht == 'VHT40' || ht == 'HE40')
+		return chan + 'l';         // 40 MHz lower sideband
+	if (ht == 'VHT160' || ht == 'HE160') {
+		// 2026-11-18: 160 MHz verified on-device. The missing step was BSS
+		// enable (wl bss 1) after ap 1; hostapd then comes up at the current
+		// chanspec. See work/wifi/WIRELESS-160MHZ.md for the evidence.
+		return chan + '/160';
+	}
+	return chan + '/80';           // default / VHT80 / HE80
+}
+
+function ht_candidates(dev) {
+	let is5g = is5g_dev(dev);
+	let c = dev.config;
+	let base = '' + (c.htmode ?? '');
+	if (!length(base))
+		base = is5g ? 'VHT80' : 'HT20';
+	let cands = [ base ];
+	if (is5g) {
+		if (base == 'VHT160' || base == 'HE160') {
+			push(cands, 'VHT80');
+			push(cands, 'VHT40');
+		}
+		if (base == 'VHT80')
+			push(cands, 'VHT40');
+		if (base == 'VHT80' || base == 'VHT40')
+			push(cands, 'HT20');
+	} else if (base != 'HT20' && base != 'NOHT') {
+		push(cands, 'HT20');
+	}
+	push(cands, 'NOHT');
+	return cands;
+}
+
+function gen_hostapd_conf(dev, vif, htmode_use) {
+	let c = dev.config;
+	let vc = vif.config;
+	let lines = [];
+
+	let hwmode = c.hwmode || c.band || 'a';
+	if (hwmode == '11a') hwmode = 'a';
+	if (hwmode == '11g') hwmode = 'g';
+	if (hwmode == '11b') hwmode = 'b';
+
+	let chan = int(c.channel ?? 0);
+	if (!chan || chan < 1)
+		chan = (hwmode == 'a') ? 36 : 6;
+
+	push(lines, 'interface=' + vif.ifname);
+	push(lines, 'driver=nl80211');
+	push(lines, 'ssid=' + (vc.ssid ?? 'OpenWrt'));
+
+	if (c.country)
+		push(lines, 'country_code=' + c.country);
+
+	push(lines, 'hw_mode=' + hwmode);
+	push(lines, 'channel=' + chan);
+
+	// htmode: the vendor hostapd binary does NOT understand ieee80211n/ieee80211ac
+	// or vht_oper_* directives (it only accepts a plain channel= line), so the
+	// bandwidth is controlled through the Broadcom-native wl chanspec (see
+	// chanspec_for / dev_setup), not through hostapd conf lines.
+	let wmm = 0;
+
+	// encryption map: LuCI writes psk2 / psk / psk-mixed / psk+psk2 / none
+	let enc = vc.encryption ?? 'none';
+	let key = vc.key ?? '';
+	let wpa = 0;
+	if (enc == 'psk2' || enc == 'psk2+ccmp' || enc == 'psk2+tkip')
+		wpa = 2;
+	else if (enc == 'psk' || enc == 'psk+ccmp' || enc == 'psk+tkip')
+		wpa = 1;
+	else if (enc == 'psk-mixed' || enc == 'psk+psk2' || enc == 'mixed-psk')
+		wpa = 3;
+	else if (enc != 'none')
+		warn('iface ' + vif.name + ': unsupported encryption ' + enc + ', falling back to open');
+
+	if (wpa) {
+		if (length(key) < 8)
+			warn('iface ' + vif.name + ': WPA passphrase shorter than 8 chars, hostapd will refuse it');
+		push(lines, 'auth_algs=1');
+		push(lines, 'wpa=' + wpa);
+		let km = 'WPA-PSK';
+		if (tobool(vc.ieee80211r)) {
+			km = 'FT-PSK';
+			push(lines, 'mobility_domain=' + (vc.mobility_domain ?? '4f57'));
+			push(lines, 'ft_psk_generate_local=' + (vc.ft_psk_generate_local == '0' ? '0' : '1'));
+			if (tobool(vc.ft_over_ds))
+				push(lines, 'ft_over_ds=1');
+		}
+		push(lines, 'wpa_key_mgmt=' + km);
+		push(lines, 'rsn_pairwise=CCMP');
+		push(lines, 'wpa_pairwise=CCMP');
+		push(lines, 'wpa_passphrase=' + key);
+		if (tobool(vc.proxy_arp))
+			push(lines, 'proxy_arp=1');
+	} else {
+		push(lines, 'auth_algs=1');
+	}
+
+	// 802.11k / 802.11v / WNM: written unconditionally (outside the "if (wpa)"
+	// block), so they also work on an open AP.  The vendor hostapd 2.7 build
+	// has the RRM (neighbour/beacon report) and BSS Transition Management code
+	// compiled in, but only knows the upstream 2.7 option names -- not the
+	// OpenWrt-style ieee80211k/ieee80211v aliases.  Map both names and accept
+	// a per-radio (wifi-device) setting as a fallback for LuCI/CLI users.
+	let rrm_n = tobool(vc.rrm_neighbor_report) || tobool(vc.ieee80211k) ||
+		    tobool(c.ieee80211k);
+	let rrm_b = tobool(vc.rrm_beacon_report) || tobool(vc.ieee80211k) ||
+		    tobool(c.ieee80211k);
+	let btm = tobool(vc.bss_transition) || tobool(vc.ieee80211v) ||
+		  tobool(c.ieee80211v);
+	if (rrm_n)
+		push(lines, 'rrm_neighbor_report=1');
+	if (rrm_b)
+		push(lines, 'rrm_beacon_report=1');
+	if (btm)
+		push(lines, 'bss_transition=1');
+	if (tobool(vc.wnm_sleep_mode))
+		push(lines, 'wnm_sleep_mode=1');
+	if (tobool(vc.wnm_sleep_mode_no_keys))
+		push(lines, 'wnm_sleep_mode_no_keys=1');
+
+	if (tobool(vc.hidden))
+		push(lines, 'ignore_broadcast_ssid=1');
+
+	push(lines, 'wmm_enabled=' + wmm);
+
+	let conf = '';
+	for (let l in lines)
+		conf += l + '\n';
+	writefile(conf_path(dev.name), conf);
+	return conf_path(dev.name);
+}
+
+function dev_teardown(dev, silent) {
+	if (dev.state == 'teardown' || dev.state == 'down')
+		return;
+
+	dev.state = 'teardown';
+
+	for (let vif in dev.vifs)
+		link_up(vif, false);
+
+	kill_hostapd(dev);
+
+	if (dev.proc_timer) {
+		dev.proc_timer.cancel();
+		delete dev.proc_timer;
+	}
+
+	dev.pids = [];
+	dev.pid = null;
+	dev.state = 'down';
+
+	if (!silent)
+		info('device ' + dev.name + ' down');
+}
+
+function dev_setup(dev) {
+	if (dev.state == 'setup') {
+		// already running a setup; force restart
+		dev_teardown(dev, true);
+	} else if (dev.state == 'up') {
+		dev_teardown(dev, true);
+	}
+
+	dev.state = 'setup';
+
+	let vif = null;
+	for (let v in dev.vifs) {
+		if (v.config.mode == 'ap') {
+			vif = v;
+			break;
+		}
+	}
+
+	if (!vif) {
+		warn('device ' + dev.name + ': no ap iface, skipping');
+		dev.state = 'down';
+		return;
+	}
+
+	dev.active_vif = vif;
+
+	if (!access('/sys/class/net/' + vif.ifname, 'r')) {
+		warn('netdev ' + vif.ifname + ' not present, is the dhd driver loaded?');
+		dev.state = 'down';
+		return;
+	}
+
+	let cands = ht_candidates(dev);
+	let fb = dev.fb_index ?? 0;
+	if (fb >= length(cands)) {
+		warn('device ' + dev.name + ': all htmode candidates exhausted, giving up');
+		dev.fb_index = 0;
+		dev.state = 'down';
+		return;
+	}
+	let cs = chanspec_for(dev, vif);
+	// Hand the uci country to the driver before the AP is started; see
+	// bgw_country_publish() above.
+	bgw_country_publish(vif.ifname, dev.config.country);
+	// Canonical Broadcom bring-up sequence: tear down the BSS (ap 0),
+	// set the chanspec while the BSS is down, then re-arm AP mode.
+	// Setting the chanspec on a live BSS is unreliable on this DHD
+	// (wl1 silently kept its old chanspec until this sequence was used).
+	system(WL_BIN + ' -i ' + vif.ifname + ' ap 0 >/dev/null 2>&1');
+	// The dongle only accepts a "country" change while its interface is down
+	// (BCME_NOTDOWN otherwise: wl(1) prints "Not down").  Do it in the same
+	// BSS-down window as the chanspec.  For a code the firmware does not know
+	// (its country table is US-only on this image) the command fails and the
+	// driver logs "bgw-country: ... FAILED" at AP start; the AP still comes up.
+	if (dev.config.country && length(dev.config.country) == 2) {
+		system(WL_BIN + ' -i ' + vif.ifname + ' down >/dev/null 2>&1');
+		// single-quote the code: "#u"/"#r" would otherwise start a shell comment
+		system(WL_BIN + ' -i ' + vif.ifname + " country '" +
+		       dev.config.country + "' >/dev/null 2>&1");
+		system(WL_BIN + ' -i ' + vif.ifname + ' up >/dev/null 2>&1');
+		info('country: ' + vif.ifname + ' requested ' + dev.config.country +
+		     ' (down/country/up)');
+	}
+	if (cs)
+		system(WL_BIN + ' -i ' + vif.ifname + ' chanspec ' + cs + ' >/dev/null 2>&1');
+	system(WL_BIN + ' -i ' + vif.ifname + ' ap 1 >/dev/null 2>&1');
+
+	let conf = gen_hostapd_conf(dev, vif, cands[fb]);
+	info('launching hostapd for ' + dev.name + ' conf=' + conf + ' ifname=' + vif.ifname + ' htmode=' + cands[fb] + (fb ? ' (fallback ' + fb + ')' : ''));
+
+	dev.proc = netifd.process({
+		cb: () => {
+			info('hostapd process for ' + dev.name + ' exited');
+			if (dev.state == 'up' || dev.state == 'setup') {
+				dev_teardown(dev, true);
+				dev.retry = (dev.retry ?? 3) - 1;
+				if (dev.retry > 0 && dev.autostart)
+					uloop.timer(4000, () => { if (dev.autostart && dev.state == 'down') dev_setup(dev); });
+			}
+		},
+		dir: wireless.path,
+		argv: [HOSTAPD_LOADER, '--library-path', HOSTAPD_LIBS, HOSTAPD_BIN, conf],
+		log_prefix: 'wifi',
+	});
+
+	if (!dev.proc)
+		warn('failed to spawn hostapd for ' + dev.name);
+
+	if (dev.proc_timer)
+		dev.proc_timer.cancel();
+	dev.proc_timer = uloop.timer(6000, () => {
+		let pids = find_hostapd_pids(conf_path(dev.name));
+		if (!length(pids)) {
+			let cands = ht_candidates(dev);
+			warn('hostapd not alive after setup (see logread, prefix wifi)');
+			dev.fb_index = (dev.fb_index ?? 0) + 1;
+			if (dev.fb_index < length(cands)) {
+				warn('device ' + dev.name + ': htmode fallback -> ' + cands[dev.fb_index]);
+				dev_setup(dev);
+			} else {
+				dev.fb_index = 0;
+				dev.state = 'down';
+			}
+			return;
+		}
+		dev.pids = pids;
+		dev.pid = pids[0];
+		dev.fb_index = 0;
+		dev.state = 'up';
+		if (cs)
+			info('device ' + dev.name + ': chanspec ' + cs + ' in use');
+		info('device ' + dev.name + ' up, ifname=' + vif.ifname + ' pid=' + pids[0]);
+		link_up(vif, true);
+	});
+}
+
+function dev_status(dev) {
+	let interfaces = [];
+	for (let vif in dev.vifs) {
+		let cur = {
+			section: vif.name,
+			config: vif.config,
+		};
+		if (dev.state == 'up' && dev.active_vif == vif)
+			cur.ifname = vif.ifname;
+		push(interfaces, cur);
+	}
+	let is5g = is5g_dev(dev);
+	let hwmodes = is5g ? [ 'ax', 'ac', 'n' ] : [ 'b', 'g', 'n' ];
+	// 2026-11-18: 160 MHz verified working (WLW-BSS-enable step), re-offered.
+	let htmodes = is5g
+		? [ 'HT20', 'HT40', 'VHT20', 'VHT40', 'VHT80', 'VHT160', 'HE20', 'HE40', 'HE80', 'HE160' ]
+		: [ 'HT20' ];
+	return {
+		up: dev.state == 'up',
+		pending: dev.state == 'setup' || dev.state == 'teardown',
+		autostart: !!dev.autostart,
+		disabled: tobool(dev.config.disabled),
+		retry_setup_failed: false,
+		config: dev.config,
+		interfaces,
+		iwinfo: {
+			phy: dev.name,
+			type: 'bcmdhd',
+			country: 'US',
+			hwmodes,
+			hwmodes_text: is5g ? 'ax/ac/n' : 'b/g/n',
+			htmodes,
+		},
+	};
+}
+
+function config_init(uci) {
+	let config = {};
+	try {
+		config = uci.get_all('wireless') ?? {};
+	} catch (e) {
+		warn('no wireless config');
+	}
+
+	let newdevs = {};
+	let ifaces = [];
+
+	for (let name, data in config) {
+		if (tobool(data.disabled) && data['.type'] != 'wifi-device')
+			continue;
+
+		if (data['.type'] == 'wifi-device') {
+			// 'mac80211' is accepted as an alias so the LuCI frontend
+			// renders the standard device/encryption UI for our driver.
+			if (data.type != 'bcmdhd' && data.type != 'mac80211') {
+				warn('unsupported wifi-device type ' + data.type + ' for ' + name);
+				continue;
+			}
+			newdevs[name] = {
+				name,
+				config: {
+					type: 'bcmdhd',
+					channel: data.channel,
+					hwmode: data.hwmode,
+					band: data.band,
+					country: data.country,
+					htmode: data.htmode,
+					disabled: data.disabled,
+				},
+				vifs: [],
+				state: 'down',
+				autostart: !tobool(data.disabled),
+				retry: 3,
+				pids: [],
+			};
+		} else if (data['.type'] == 'wifi-iface') {
+			push(ifaces, { name, data });
+		}
+	}
+
+	for (let it in ifaces) {
+		let name = it.name;
+		let data = it.data;
+		let devs = data.device;
+		if (type(devs) != 'array')
+			devs = [devs];
+
+		let network = data.network;
+		if (type(network) != 'array')
+			network = network ? [network] : [];
+
+		let vif = {
+			name,
+			config: {
+				mode: data.mode ?? 'ap',
+				ssid: data.ssid,
+				encryption: data.encryption,
+				key: data.key,
+				hidden: data.hidden,
+				ieee80211r: data.ieee80211r,
+				mobility_domain: data.mobility_domain,
+				ft_psk_generate_local: data.ft_psk_generate_local,
+				ft_over_ds: data.ft_over_ds,
+				rrm_neighbor_report: data.rrm_neighbor_report,
+				rrm_beacon_report: data.rrm_beacon_report,
+				ieee80211k: data.ieee80211k,
+				ieee80211v: data.ieee80211v,
+				bss_transition: data.bss_transition,
+				wnm_sleep_mode: data.wnm_sleep_mode,
+				wnm_sleep_mode_no_keys: data.wnm_sleep_mode_no_keys,
+				proxy_arp: data.proxy_arp,
+				ifname: data.ifname,
+				network,
+			},
+			ifname: data.ifname,
+		};
+
+		for (let dn in devs) {
+			let dev = newdevs[dn];
+			if (!dev)
+				continue;
+			if (!vif.ifname)
+				vif.ifname = (dev.name == 'radio0') ? 'wl0' :
+				             (dev.name == 'radio1') ? 'wl1' :
+				             (dev.name == 'radio2') ? 'wl2' : 'wl0';
+			vif.config.ifname = vif.ifname;
+			push(dev.vifs, vif);
+		}
+	}
+
+	for (let name, dev in wireless.devices) {
+		if (!newdevs[name]) {
+			info('device ' + name + ' removed');
+			dev_teardown(dev, true);
+			delete wireless.devices[name];
+		}
+	}
+
+	for (let name, dev in newdevs) {
+		let cur = wireless.devices[name];
+		if (cur) {
+			cur.config = dev.config;
+			cur.vifs = dev.vifs;
+			cur.autostart = dev.autostart;
+			cur.retry = 3;
+			if (cur.state == 'up')
+				cur.pending_restart = true;
+			else if (cur.state == 'setup')
+				dev_teardown(cur, true);
+		} else {
+			wireless.devices[name] = dev;
+		}
+	}
+}
+
+function config_start() {
+	uloop.timer(1000, () => {
+		for (let name, dev in wireless.devices) {
+			if (dev.autostart && (dev.state == 'down' || dev.pending_restart)) {
+				delete dev.pending_restart;
+				dev_setup(dev);
+			}
+		}
+	});
+}
+
+function check_interfaces() {
+	for (let name, dev in wireless.devices) {
+		if (dev.autostart && dev.state == 'down') {
+			dev.pending_restart = true;
+			config_start();
+			break;
+		}
+	}
+}
+
+function hotplug(ifname, add) {
+	for (let name, dev in wireless.devices) {
+		if (dev.state != 'up')
+			continue;
+		for (let vif in dev.vifs) {
+			if (vif.ifname == ifname && add)
+				link_up(vif, true);
+		}
+	}
+}
+
+const ubus_obj = {
+	up: {
+		args: { device: '' },
+		call: function(req) {
+			let want = req.args.device;
+			for (let name, dev in wireless.devices) {
+				if (want && name != want)
+					continue;
+				dev.autostart = true;
+				dev_setup(dev);
+			}
+			return 0;
+		}
+	},
+	down: {
+		args: { device: '' },
+		call: function(req) {
+			let want = req.args.device;
+			for (let name, dev in wireless.devices) {
+				if (want && name != want)
+					continue;
+				dev.autostart = false;
+				dev_teardown(dev, false);
+			}
+			return 0;
+		}
+	},
+	reconf: {
+		args: { device: '' },
+		call: function(req) {
+			let want = req.args.device;
+			for (let name, dev in wireless.devices) {
+				if (want && name != want)
+					continue;
+				if (dev.autostart)
+					dev_setup(dev);
+			}
+			return 0;
+		}
+	},
+	retry: {
+		args: { device: '' },
+		call: function(req) {
+			return 0;
+		}
+	},
+	status: {
+		args: { device: '' },
+		call: function(req) {
+			let want = req.args.device;
+			let ret = {};
+			for (let name, dev in wireless.devices) {
+				if (want && name != want)
+					continue;
+				ret[name] = dev_status(dev);
+			}
+			return ret;
+		}
+	},
+	notify: {
+		args: { command: 0, device: '', interface: '', vlan: '', data: {} },
+		call: function(req) {
+			return 0;
+		}
+	},
+	get_validate: {
+		args: { device: '' },
+		call: function(req) {
+			let want = req.args.device;
+			let ret = {};
+			for (let name, dev in wireless.devices) {
+				if (want && name != want)
+					continue;
+				ret[name] = {
+					device: {
+						type: 'string',
+						channel: 'uinteger',
+						hwmode: 'string',
+						htmode: 'string',
+						band: 'string',
+						country: 'string',
+						disabled: 'bool',
+					},
+					interface: {
+						device: 'string',
+						network: 'list(string)',
+						mode: 'string',
+						ssid: 'string',
+						encryption: 'string',
+						key: 'string',
+						hidden: 'bool',
+						ieee80211r: 'bool',
+						mobility_domain: 'string',
+						ft_psk_generate_local: 'bool',
+						ft_over_ds: 'bool',
+						rrm_neighbor_report: 'bool',
+						rrm_beacon_report: 'bool',
+						bss_transition: 'bool',
+						wnm_sleep_mode: 'bool',
+						wnm_sleep_mode_no_keys: 'bool',
+						proxy_arp: 'bool',
+						ifname: 'string',
+					},
+					vlan: {},
+					station: {},
+				};
+			}
+			return ret;
+		}
+	},
+};
+
+wireless.obj = ubus.publish('network.wireless', ubus_obj);
+
+return {
+	hotplug,
+	config_init,
+	config_start,
+	check_interfaces,
+};

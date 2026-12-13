@@ -1,0 +1,16 @@
+# /lib/preinit/01_bgw_tmp -- task-72 (v12)
+# Mount tmpfs on /tmp before any other preinit hook needs it.
+#
+# On a squashfs root /tmp is a read-only directory: 01/02_sysinfo, 30_failsafe_wait
+# and 82_config_generate all write under /tmp, and board.json is generated at
+# first boot (the base tree has no /etc/board.json). Source order = hook order,
+# and "01_bgw_tmp" sorts before "01_sysinfo_acpi".
+do_bgw_tmp() {
+	grep -q " /tmp " /proc/mounts 2>/dev/null && return 0
+	mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null || {
+		echo "bgw-tmp: WARN could not mount tmpfs on /tmp" > /dev/kmsg 2>/dev/null
+	}
+	return 0
+}
+
+boot_hook_add preinit_main do_bgw_tmp

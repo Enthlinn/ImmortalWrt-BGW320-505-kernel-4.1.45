@@ -1,0 +1,3 @@
+#!/bin/sh
+# task-61: vendor glibc binary on a musl rootfs -- explicit loader call.
+exec /opt/wifi/glibc/lib/ld-linux.so.3 --library-path /opt/wifi/glibc/lib /opt/wifi/bin/wlconf.bin "$@"

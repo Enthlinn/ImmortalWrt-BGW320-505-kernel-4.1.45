@@ -1,0 +1,18 @@
+--- pristine/src/proto/bcmmsgbuf.h	2026-11-24 15:00:58.319476336 +0800
++++ src/proto/bcmmsgbuf.h	2026-11-24 15:00:58.334997525 +0800
+@@ -54,7 +54,15 @@
+ #define H2DRING_TXPOST_MAX_ITEM			512
+ #define H2DRING_RXPOST_MAX_ITEM			512
+ #else /* !STBLINUX */
++#ifdef DHD17_TXPOST_MAX_ITEM
++/* Port override (work/hnd17-port, hnd17-stageB-report.md SS7.8.7): the native
++ * 17.10.77.15 driver of this board prints
++ *   H2D TxPost : format 1 = type 2 size 32 max 2560 hdr_off 16
++ * so this is an item *count* (per txpost/flowring), not a byte size. */
++#define H2DRING_TXPOST_MAX_ITEM			DHD17_TXPOST_MAX_ITEM
++#else
+ #define H2DRING_TXPOST_MAX_ITEM			1024
++#endif
+ #define H2DRING_RXPOST_MAX_ITEM			1024
+ #endif /* !STBLINUX */
+ #define H2DRING_CTRL_SUB_MAX_ITEM		64

@@ -1,0 +1,6 @@
+# BGW320-505 v21 -- dnsmasq native directive (DHCP server enabled on br-lan)
+# Keep the WAN port out of the DHCP server: eth0 is the DHCP *client* side.
+# Shipped because the v21 release spec names /etc/config/dnsmasq as the audit
+# copy of this directive; the running instance also loads /etc/dnsmasq.conf,
+# which carries the same line (see IMAGE-SYNC-v21.md "needs board check").
+no-dhcp-interface=eth0

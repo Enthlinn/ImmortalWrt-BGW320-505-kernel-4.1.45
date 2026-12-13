@@ -1,0 +1,62 @@
+--- pristine/src/dhd_sys/dhd_pcie.c	2026-11-24 14:48:45.504643268 +0800
++++ src/dhd_sys/dhd_pcie.c	2026-11-24 16:53:35.686329733 +0800
+@@ -2665,6 +2665,10 @@
+ 		}
+ 	}
+ 
++#if defined(DHD17_PORT_BOARD_MAC)
++	/* the nvram we are building is downloaded into *this* radio's dongle */
++	dhd17_boardmac_set_unit(bus->dhd->pub.unit);
++#endif
+ 	if (dbushost_initvars_flash(bus->sih,
+ 		bus->osh, &ptr,
+ 		(nvram_len - tmp_nvram_len)) != 0) {
+@@ -8111,6 +8115,31 @@
+ 			DHD_PCIE_IPC(("\t Config  : HWA RxCpl rings %u\n",
+ 				max_rxcpln_rings));
+ 		}
++#ifdef DHD17_HCAP_RXPOST_ONLY
++		/* Port variant (work/hnd17-port, hnd17-stageB-report.md SS7.8):
++		 * advertise *only* the RXPOST iDMA bit - the one bit that is
++		 * proven to be required (it is what fixed RX).  Everything else
++		 * (TxCpl/RxCpl/TxPost) goes back to the classic paths. */
++		hwa_caps &= PCIE_IPC_HCAP1_HWA_RXPOST_IDMA;
++		pcie_ipc->hcap1 &= ~(PCIE_IPC_HCAP1_HWA_TXCPL_IDMA |
++			PCIE_IPC_HCAP1_HWA_RXCPL_IDMA | PCIE_IPC_HCAP1_HWA_TXPOST);
++		DHD_ERROR(("DHD17: HWA caps forced to RXPOST only (hwa_caps=0x%08x)\n",
++			hwa_caps));
++#endif
++#ifdef DHD17_NO_HWA_TXCPL
++		/* Port variant: do not advertise/use HWA iDMA TxCpl, so TX
++		 * completions come back the classic way. */
++		hwa_caps &= ~PCIE_IPC_HCAP1_HWA_TXCPL_IDMA;
++		pcie_ipc->hcap1 &= ~PCIE_IPC_HCAP1_HWA_TXCPL_IDMA;
++		DHD_ERROR(("DHD17: HWA TxCpl masked (hwa_caps=0x%08x)\n", hwa_caps));
++#endif
++#ifdef DHD17_IPC_DIAG
++		DHD_ERROR(("DHD17 IPC: rev=%u flags=0x%08x dcap1=0x%08x dcap2=0x%08x "
++			"hcap1=0x%08x hwa_caps=0x%08x dhdhdr_req=%u\n",
++			bus->pcie_ipc_revision, pcie_ipc->flags, pcie_ipc->dcap1,
++			pcie_ipc->dcap2, pcie_ipc->hcap1, hwa_caps,
++			(pcie_ipc->flags & PCIE_IPC_FLAGS_DHDHDR) ? 1 : 0));
++#endif
+ 		pcie_ipc->hcap1 |= hwa_caps;
+ 		dhd_prot_set_hwa_caps(bus->dhd, hwa_caps);
+ 	}
+@@ -8143,6 +8172,16 @@
+ 	}
+ 	pcie_ipc->hcap1 |= PCIE_IPC_HCAP1_HW_COHERENCY;
+ 
++#ifdef DHD17_FORCE_HCAP
++	/* Port variant (hnd17-stageB-report.md SS7.8.7): clamp the advertised
++	 * hcap1 to the exact value the native 17.10.77.15 driver advertises on
++	 * this board (0x0f860281), i.e. same four HWA bits but IPC revision 1
++	 * instead of 5.  This is the last write to hcap1 in the attach path. */
++	pcie_ipc->hcap1 = (uint32)(DHD17_FORCE_HCAP);
++	DHD_ERROR(("DHD17: hcap1 forced to 0x%08x (native match)\n",
++		pcie_ipc->hcap1));
++#endif
++
+ 	pcie_ipc->host_physaddrhi = host_physaddrhi;
+ 
+ 	pcie_ipc_rings->rxpost_data_buf_len = DHD_RX_PKT_BUFSZ - DHD_RX_PKT_ALIGN;

@@ -1,0 +1,11 @@
+--- a/src/glue/dhd_nbuff.c
++++ b/src/glue/dhd_nbuff.c
+@@ -173,7 +173,7 @@
+ 			DHD_PKTTAGS_POOL_PUT((void *)fkb_p->dhd_pkttag_info_p);
+ 			fkb_p->dhd_pkttag_info_p=NULL;
+ 		}
+-		else if(_is_in_skb_tag_(fkb_p->ptr, fkb_p->flags))
++		else if(_is_in_skb_tag_(fkb_p->flags))
+ 		{ /* free fkbinSkb , convert back to skb and free */
+ 			fkb_p->dirty_p = 0x0; /* blog_p is reset here */
+ #if defined(BCM_BLOG)

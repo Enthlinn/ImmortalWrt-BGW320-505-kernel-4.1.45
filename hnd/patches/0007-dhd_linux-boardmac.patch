@@ -1,0 +1,100 @@
+--- pristine/src/dhd_sys/dhd_linux.c	2026-11-24 15:17:34.870625033 +0800
++++ src/dhd_sys/dhd_linux.c	2026-11-24 16:54:05.924319557 +0800
+@@ -12808,6 +12808,17 @@
+ #endif /* LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 31) */
+ 		if (!ETHER_ISNULLADDR(dhd->pub.mac.octet))
+ 			memcpy(temp_addr, dhd->pub.mac.octet, ETHER_ADDR_LEN);
++#if defined(DHD17_PORT_BOARD_MAC)
++		/* Port addition: the dongle of a not-yet-provisioned board reports
++		 * the default 00:90:4c:1b:00:01 for every radio.  If board data
++		 * tells us the real per-unit address, use it (and keep
++		 * dhd->pub.mac/ifp->mac_addr consistent with the netdev).
++		 */
++		if (dhd17_boardmac_apply(dhd->pub.unit, temp_addr) == 0) {
++			memcpy(dhd->pub.mac.octet, temp_addr, ETHER_ADDR_LEN);
++			memcpy(ifp->mac_addr, temp_addr, ETHER_ADDR_LEN);
++		}
++#endif
+ 	} else {
+ 		/*
+ 		 * We have to use the primary MAC for virtual interfaces
+@@ -12850,6 +12861,79 @@
+ 	 */
+ 	memcpy(net->dev_addr, temp_addr, ETHER_ADDR_LEN);
+ 
++#if defined(DHD17_PORT_BOARD_MAC)
++	/*
++	 * Belt and braces: the address chosen above goes through temp_addr and a
++	 * handful of OEM/mac_addr-override paths rewrite dev_addr between here and
++	 * register_netdevice().  Re-apply the board address immediately before the
++	 * netdev becomes visible, so dev_addr is provably the board value (this is
++	 * idempotent: when there is no board data dhd17_boardmac_apply() fails and
++	 * nothing changes).
++	 */
++	{
++		unsigned char board_mac[ETHER_ADDR_LEN];
++
++		if (dhd17_boardmac_apply(dhd->pub.unit, board_mac) == 0 &&
++		    memcmp(net->dev_addr, board_mac, ETHER_ADDR_LEN)) {
++			DHD_ERROR(("dhd17_boardmac: [%s] dev_addr %02x:%02x:%02x:%02x:%02x:%02x"
++				" -> %02x:%02x:%02x:%02x:%02x:%02x\n", net->name,
++				net->dev_addr[0], net->dev_addr[1], net->dev_addr[2],
++				net->dev_addr[3], net->dev_addr[4], net->dev_addr[5],
++				board_mac[0], board_mac[1], board_mac[2],
++				board_mac[3], board_mac[4], board_mac[5]));
++			memcpy(net->dev_addr, board_mac, ETHER_ADDR_LEN);
++			memcpy(dhd->pub.mac.octet, board_mac, ETHER_ADDR_LEN);
++		}
++	}
++#endif /* DHD17_PORT_BOARD_MAC */
++
++#if defined(DHD17_PORT_BOARD_MAC) && defined(DHD17_BOARDMAC_SET_DONGLE)
++	/*
++	 * Dongle side.  The nvram we hand the dongle at download carries
++	 * "macaddr"/"wl<n>_hwaddr" (dhd17_boardmac_append_params), but a firmware
++	 * that ignores it keeps cur_etheraddr at the unprovisioned default.  Read
++	 * it back once and, only when it disagrees, program the dongle - after
++	 * this both the netdev and the radio report the board address, so the
++	 * board no longer needs a boot-time "wl -i wlN cur_etheraddr ...".
++	 */
++	if (ifidx == 0) {
++		unsigned char board_mac[ETHER_ADDR_LEN];
++		unsigned char cur_mac[ETHER_ADDR_LEN];
++		int rc;
++
++		memset(cur_mac, 0, sizeof(cur_mac));
++		if (dhd17_boardmac_apply(dhd->pub.unit, board_mac) == 0) {
++			extern int _dhd_set_mac_address(dhd_info_t *dhd, int ifidx, uint8 *addr);
++
++			rc = dhd_iovar(&dhd->pub, 0, "cur_etheraddr", NULL, 0,
++				(char *)cur_mac, ETHER_ADDR_LEN, FALSE);
++			if (rc < 0) {
++				DHD_ERROR(("dhd17_boardmac: cur_etheraddr read failed (%d)\n", rc));
++			} else if (!memcmp(cur_mac, board_mac, ETHER_ADDR_LEN)) {
++				DHD_ERROR(("dhd17_boardmac: dongle already reports "
++					"%02x:%02x:%02x:%02x:%02x:%02x\n",
++					cur_mac[0], cur_mac[1], cur_mac[2],
++					cur_mac[3], cur_mac[4], cur_mac[5]));
++			} else {
++				DHD_ERROR(("dhd17_boardmac: dongle %02x:%02x:%02x:%02x:%02x:%02x"
++					" != board %02x:%02x:%02x:%02x:%02x:%02x - programming\n",
++					cur_mac[0], cur_mac[1], cur_mac[2], cur_mac[3],
++					cur_mac[4], cur_mac[5], board_mac[0], board_mac[1],
++					board_mac[2], board_mac[3], board_mac[4], board_mac[5]));
++				if (_dhd_set_mac_address(dhd, 0, board_mac) < 0) {
++					DHD_ERROR(("dhd17_boardmac: dongle rejected "
++						"cur_etheraddr\n"));
++				} else {
++					DHD_ERROR(("dhd17_boardmac: dongle MAC programmed -> "
++						"%02x:%02x:%02x:%02x:%02x:%02x\n",
++						board_mac[0], board_mac[1], board_mac[2],
++						board_mac[3], board_mac[4], board_mac[5]));
++				}
++			}
++		}
++	}
++#endif /* DHD17_PORT_BOARD_MAC && DHD17_BOARDMAC_SET_DONGLE */
++
+ 	if (ifidx == 0) {
+ 		printf("%s\n", dhd_version);
+ #ifdef WL_CFG80211

@@ -1,0 +1,63 @@
+#!/bin/sh
+# bgw-wan-mode —— 切换 2 号机的 WAN 形态（PSP 只在 rdpa_mw init 时读一次，必须重启生效）
+# 用法: bgw-wan-mode [gbe|lan-ae|wan-ae|lan-ae25|wan-ae25|lan-ae10|wan-ae10|pon|show]
+#   gbe     现状：WAN=eth0(GBE)，SFP 笼不启用            PSP: RdpaWanType=GBE  WanOEMac=EMAC0
+#   lan-ae  SFP 笼当 1G LAN 口（sfp0 进 br-lan）          PSP: GBE  + EPONMAC + 0101
+#   wan-ae  SFP 笼当 1G WAN 口（network.wan.device=sfp0） PSP: GBE  + EPONMAC + 0101
+#   lan-ae25 / wan-ae25  同上但走 2.5G AE（2500BASE-X）    PSP: GBE  + EPONMAC + 2525
+#   lan-ae10 / wan-ae10  同上但走 10G AE（10GBASE-R）      PSP: GBE  + EPONMAC + 1010
+#   pon     接光纤 PON（实验性，未上板验证）              PSP: GPON + EMAC0
+#
+# 本脚本只做三件事：写 /data/bgw-wan-mode、摆 PSP、reboot。它**不碰** uci；
+# uci 归属由启动脚本收敛（S10 负责非 AE 模式清理，S19 负责 AE 模式的 sfp0/eth4 归属）。
+# LAN / WAN 两个角色都已支持：eth4（5G 口）始终留在 br-lan，WAN 只能是 eth0 或 sfp0。
+# v20 (2026-12-03): AE netdev 驱动里固定叫 eth5，S19 建出后立刻改名 sfp0；
+#   这里只认 sfp0，同时把旧板的 eth5 当“历史残留”显示出来方便排查。
+set -u
+M=/data/bgw-wan-mode
+# v17: the AE/PON tooling is in the ROOTFS now, so switching modes also works
+# with /data wiped.  /data/ae-tools stays as the backward-compatible fallback.
+T=""
+for d in /usr/lib/bgw/ae-tools /data/ae-tools; do
+	[ -x "$d/psptool" ] && { T="$d"; break; }
+done
+[ -n "$T" ] || T=/usr/lib/bgw/ae-tools
+[ -x /tmp/psptool ] || { cp $T/psptool /tmp/psptool 2>/dev/null; chmod +x /tmp/psptool 2>/dev/null; }
+curT() { /tmp/psptool get /data/scratchpad RdpaWanType 2>/dev/null; }
+curM() { /tmp/psptool get /data/scratchpad WanOEMac 2>/dev/null; }
+curR() { /tmp/psptool get /data/scratchpad WanRate 2>/dev/null; }
+case "${1:-show}" in
+  show|"")
+    echo "mode=$(cat $M 2>/dev/null || echo gbe)"
+    echo "psp: RdpaWanType=$(curT) WanOEMac=$(curM) WanRate=$(curR)"
+    [ -f /proc/aemode/switch ] && echo "ae: active" || echo "ae: inactive"
+    echo "sfp0: $([ -e /sys/class/net/sfp0 ] && echo present || echo absent)"
+    echo "eth5(legacy): $([ -e /sys/class/net/eth5 ] && echo present || echo absent)"
+    # v19: 双角色核对 —— 这三行是 lan/wan 切换是否收敛干净的判据
+    echo "wan.device=$(uci -q get network.wan.device 2>/dev/null)"
+    echo "wan.proto=$(uci -q get network.wan.proto 2>/dev/null)"
+    BRS=$(uci -q show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.name='br-lan'$/\1/p" | head -1)
+    echo "br-lan.ports=$(uci -q get network.${BRS:-@device[0]}.ports 2>/dev/null)"
+    echo "nft.masq=$(nft list ruleset 2>/dev/null | sed -n 's/^[[:space:]]*oifname \"\([^\"]*\)\" masquerade$/\1/p' | tr '\n' ',' )"
+    ;;
+  lan-ae|wan-ae|lan-ae25|wan-ae25|lan-ae10|wan-ae10|gbe|pon)
+    case "$1" in
+      lan-ae|wan-ae)         wantT=GBE;  wantM=EPONMAC; wantR=0101; SRC=$T/scratchpad.ae ;;
+      lan-ae25|wan-ae25)     wantT=GBE;  wantM=EPONMAC; wantR=2525; SRC=$T/scratchpad.ae25 ;;
+      lan-ae10|wan-ae10)     wantT=GBE;  wantM=EPONMAC; wantR=1010; SRC=$T/scratchpad.ae10 ;;
+      pon)                   wantT=GPON; wantM=EMAC0;   wantR=0101; SRC=$T/scratchpad.pon ;;   # GPON 的 WanRate 语义未验证，seed 实为 0101
+      gbe)                   wantT=GBE;  wantM=EMAC0;   wantR=0101; SRC=$T/scratchpad.gbe ;;
+    esac
+    [ -f "$SRC" ] || { echo "missing $SRC"; exit 1; }
+    echo "$1" > $M 2>/dev/null || { echo "cannot write $M (read-only /data?)"; exit 1; }
+    sync
+    if [ ! -f /data/scratchpad ]; then
+      cp "$SRC" /data/scratchpad 2>/dev/null && sync && echo "psp seeded from $SRC"
+    fi
+    if [ "$(curT)" != "$wantT" ] || [ "$(curM)" != "$wantM" ] || [ "$(curR)" != "$wantR" ]; then
+      cp "$SRC" /data/scratchpad && sync; echo "psp -> $wantT/$wantM/$wantR"
+    fi
+    echo "mode=$1 set; rebooting"; reboot
+    ;;
+  *) echo "usage: bgw-wan-mode [gbe|lan-ae|wan-ae|lan-ae25|wan-ae25|lan-ae10|wan-ae10|pon|show]"; exit 2;;
+esac

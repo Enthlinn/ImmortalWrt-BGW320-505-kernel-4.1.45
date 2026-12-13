@@ -1,0 +1,11 @@
+#!/bin/sh
+# /usr/sbin/bgw-bootmark - record every boot: increments counter, logs time + cmdline
+# 由 /etc/init.d/bgw-bootmark (S14, one-shot) 调用；原板侧由 S15bgw-wifi 开头调用。
+BID=/data/boot.id
+n=$(cat "$BID" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$BID"
+{
+  echo "=== boot #$n at $(date '+%F %T') uptime=$(cut -d' ' -f1 /proc/uptime) ==="
+  echo "cmdline: $(cat /proc/cmdline)"
+  echo "mode: $(tr -d '\r\n' < /data/bgw-wan-mode 2>/dev/null)"
+} >> /data/boot.log
+tail -400 /data/boot.log > /data/boot.log.tmp 2>/dev/null && mv /data/boot.log.tmp /data/boot.log

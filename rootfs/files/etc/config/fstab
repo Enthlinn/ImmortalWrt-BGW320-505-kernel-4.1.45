@@ -1,0 +1,15 @@
+config global
+# task-55 (v4, lead m02887): S11fstab boot() is neutered (returns 0), so /sbin/block
+# mount never runs and nothing is anon-mounted under /mnt/*; /data stays under
+# S09bgw-data (direct busybox mount of p14) and / is kernel-mounted.
+# Note (verified, task-55): p10 and p11 carry the IDENTICAL ext4 fs UUID
+# 57f8f4bc-abf4-655f-bf67-946fc0f9f25b on the device superblocks themselves
+# (work/u2/bk/p10.img == p11.img, blkid-checked) -- the duplicate is a vendor
+# firmware fact, not a config-generation error; therefore no uuid-keyed mount
+# stanzas are shipped and anon mounting is disabled by boot() neutering instead.
+	option anon_swap '0'
+	option anon_mount '0'
+	option auto_swap '0'
+	option auto_mount '0'
+	option check_fs '0'
+

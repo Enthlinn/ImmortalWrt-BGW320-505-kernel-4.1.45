@@ -1,0 +1,21 @@
+
+config system
+	option hostname 'BGW320-505'
+	option timezone 'CST-8'
+	option zonename 'Asia/Shanghai'
+	option log_proto 'udp'
+	option conloglevel '8'
+	option cronloglevel '7'
+
+config timeserver 'ntp'
+	list server 'ntp.tencent.com'
+	list server 'ntp1.aliyun.com'
+	list server 'ntp.ntsc.ac.cn'
+	list server 'cn.ntp.org.cn'
+
+config imm_init
+	option lang '1'
+	option system_chn '1'
+	option apk_mirror 'https://mirrors.vsean.net/openwrt'
+	option anon_mount '0'
+

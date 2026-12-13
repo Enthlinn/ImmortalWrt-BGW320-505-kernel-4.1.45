@@ -1,0 +1,8 @@
+# Put your custom commands here that should be executed once
+# the system init finished. By default this file does nothing.
+
+# v20 (2026-12-03): the old "sleep 10; ip link set eth0 up; ip addr add
+# 192.0.2.2xx/24 dev eth0" management fallback is REMOVED on purpose
+# (user requirement: 不保底). WAN is eth0/DHCP by default and the management
+# plane is LAN-only (192.168.1.254). Do not add a fixed management IP here.
+exit 0

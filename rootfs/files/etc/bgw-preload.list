@@ -1,0 +1,10 @@
+# /etc/bgw-preload.list -- central registry (task-59 item 3) of every object
+# that needs LD_PRELOAD=/lib/libfixrng.so on the vendor 4.1.51 kernel.
+# Root cause: 25.12 ubusd/odhcpd call getrandom(GRND_INSECURE) (Linux 5.6+);
+# vendor 4.1.51 random.c rejects the flag (-EINVAL); libfixrng.so downgrades it.
+# Do NOT preload dropbear/dnsmasq blindly -- their getrandom use is not
+# GRND_INSECURE (verified on hardware in v2/v5 real-device runs).
+# Mechanism note: musl 1.2.5 ignores /etc/ld.so.preload (glibc-only); only
+# per-process LD_PRELOAD from the environment works.
+/sbin/ubusd          wrapper /sbin/ubusd exports LD_PRELOAD=/lib/libfixrng.so then execs /sbin/ubusd.real
+/usr/sbin/odhcpd     /etc/init.d/odhcpd start_service: procd_set_param env LD_PRELOAD=/lib/libfixrng.so (procd passes environ to instances)

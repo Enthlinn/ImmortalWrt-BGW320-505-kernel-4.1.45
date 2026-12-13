@@ -1,0 +1,2 @@
+*/5 * * * * /usr/sbin/wifi-watchdog.sh
+* * * * * /usr/sbin/bgw-brguard.sh

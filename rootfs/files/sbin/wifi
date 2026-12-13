@@ -1,0 +1,52 @@
+#!/bin/sh
+# /sbin/wifi -- board shim for the netifd wireless stack on BGW320-505.
+#
+# Why this file exists:
+#   * rpcd's `luci getFeatures` reports  wifi: access('/sbin/wifi')  -> without
+#     this shim LuCI thinks the image has no WiFi (wifi=false), which hides the
+#     status-page Wireless card and makes network.js skip uci.load('wireless').
+#   * gives a normal OpenWrt-style CLI for the custom /lib/netifd/wireless.uc
+#     module (vendor dhd + vendor hostapd.bin via the glibc bridge).
+#
+# It never writes /etc/config/wireless and never starts hostapd itself; all
+# work is delegated to ubus (network.wireless / network reload), i.e. to the
+# netifd module that owns the radios.
+#
+# Usage: wifi [up|down|reload|status] [radioN]
+#   wifi                  same as `wifi up`
+#   wifi up [radioN]      start AP(s)   -> network.wireless up
+#   wifi down [radioN]    stop AP(s)    -> network.wireless down
+#   wifi reload [radioN]  re-read uci   -> network reload (restarts enabled radios)
+#   wifi status           raw JSON      -> network.wireless status
+
+devarg() {
+	[ -n "$1" ] && printf '{"device":"%s"}' "$1" || printf '{}'
+}
+
+case "$1" in
+	"")
+		ubus call network.wireless up '{}'
+		;;
+	up)
+		ubus call network.wireless up "$(devarg "$2")"
+		;;
+	down)
+		ubus call network.wireless down "$(devarg "$2")"
+		;;
+	reload|reconf)
+		ubus call network reload
+		;;
+	status)
+		ubus call network.wireless status
+		;;
+	detect)
+		# Deliberately refuse: `wifi detect > /etc/config/wireless` is a stock
+		# idiom and would wipe the hand-maintained config on this board.
+		echo "wifi: detect is not supported on this board (config is hand-maintained)" >&2
+		exit 1
+		;;
+	*)
+		echo "usage: wifi [up|down|reload|status] [radioN]" >&2
+		exit 1
+		;;
+esac

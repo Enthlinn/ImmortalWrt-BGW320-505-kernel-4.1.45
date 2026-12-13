@@ -1,0 +1,7 @@
+#!/bin/sh
+# Early HW watchdog feeder, sourced by /etc/preinit before procd/rc.d run, so
+# the board survives procd startup stalls (~271 s hard reset otherwise).
+# Handed over by /etc/init.d/hwwd-pet (S13) which pkills it and starts the
+# procd-managed instance. hwwd-pet never exits on its own: start exactly one.
+[ -x /usr/bin/hwwd-pet ] || exit 0
+/usr/bin/hwwd-pet >/dev/null 2>&1 &

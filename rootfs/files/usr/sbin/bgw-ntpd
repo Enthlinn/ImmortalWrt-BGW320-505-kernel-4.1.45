@@ -1,0 +1,45 @@
+#!/bin/sh
+# /usr/sbin/bgw-ntpd -- m12207 wrapper for the busybox ntpd procd instance.
+#
+# Why this exists:
+#  1) busybox ntpd resolves its -p peers exactly ONCE at startup and never
+#     retries.  This board has no RTC, so a boot where WAN or DNS is not up yet
+#     leaves the clock at 1970 -- and then every apk fetch fails TLS certificate
+#     validation (user m12207: "NTP总是失效，导致无法更新软件包").
+#     We therefore wait until one configured peer actually resolves, then exec.
+#  2) The upstream jail (procd_add_jail ntpd ubus + /etc/capabilities/ntpd.json)
+#     can never work on the vendor 4.1.51 kernel: ujail drops capabilities via
+#     prctl(PR_CAPBSET_DROP, n) and the kernel's CAP_LAST_CAP is 37, so dropping
+#     38 returns EINVAL and the instance dies instantly (procd reported
+#     "Instance sysntpd::instance1 s in a crash loop").  The jail is disabled in
+#     /etc/init.d/sysntpd by build-v12.sh; this wrapper runs as root.
+
+PROG=/usr/sbin/ntpd
+NSLOOKUP=/usr/bin/nslookup
+[ -x "$NSLOOKUP" ] || NSLOOKUP=nslookup
+
+peers="$(uci -q get system.ntp.server 2>/dev/null)"
+
+# IPv4 literal peers need no DNS at all -- start immediately.
+for p in $peers; do
+	case "$p" in
+	''|*[!0-9.]*) ;;
+	*) exec "$PROG" "$@" ;;
+	esac
+done
+
+n=0
+while :; do
+	for p in $peers; do
+		[ -n "$p" ] || continue
+		if "$NSLOOKUP" "$p" >/dev/null 2>&1; then
+			echo "bgw-ntpd: '$p' resolves after $((n * 2))s, starting ntpd"
+			exec "$PROG" "$@"
+		fi
+	done
+	n=$((n + 1))
+	if [ $((n % 30)) -eq 0 ]; then
+		echo "bgw-ntpd: still waiting for DNS ($((n * 2))s, peers: $peers)"
+	fi
+	sleep 2
+done

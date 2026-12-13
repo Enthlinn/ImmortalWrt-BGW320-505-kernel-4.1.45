@@ -1,0 +1,457 @@
+#!/bin/sh
+# bgw-wifi-enc v2 (2026-11-30) -- set/clear per-band WiFi encryption AT RUNTIME.
+#
+# Default boot behaviour is unchanged: with no /data/system/wifi-secret every
+# band stays OPEN (that is what S98bgw-5g-ap does).  This tool edits the SAME
+# file S98 reads at boot and then hot-restarts ONLY the affected band's
+# hostapd, so the change is live immediately AND survives a reboot.
+#
+# v2: netifd/LuCI aware.  If wireless.radioN.disabled=0 the custom
+#     /lib/netifd/wireless.uc module owns that band (it starts hostapd.bin with
+#     /var/run/hostapd-radioN.conf and respawns it).  We then edit the uci keys
+#     (wireless.default_radioN.encryption/key) and `ubus call network reload`
+#     instead of restarting the vendor conf, so there is never a second
+#     hostapd on the same BSS.  WPA3-SAE is refused on that path (the netifd
+#     module only maps none/psk/psk2/psk-mixed).  With disabled=1 (S98 path)
+#     behaviour is byte-identical to v1.
+#
+#   usage: bgw-wifi-enc status
+#          bgw-wifi-enc set <wl2|wl0|wl1> <passphrase> [wpa3]
+#          bgw-wifi-enc off <wl2|wl0|wl1|all>
+#
+#   wl2 = 2.4G  BGW-2.4G   (ch 6)
+#   wl0 = 5.4G  BGW-5.4G   (ch 36)
+#   wl1 = 5.8G  BGW-5.8G   (ch 149)
+#
+# passphrase: 8..63 characters (WPA2-PSK).  Rejected without changing anything
+#             if it is too short/long, has leading/trailing blanks, contains
+#             CR/LF, or itself ends in ":wpa3" (that suffix is the file's WPA3
+#             marker, see below).
+# wpa3:       optional literal word "wpa3" => wpa_key_mgmt=SAE + ieee80211w=1.
+#             NOT tested against this dhd/hostapd build -- prefer WPA2-PSK.
+#
+# File format (identical to S98's, one line per band, '#' comments ignored):
+#             <iface>:<passphrase>[:wpa3]
+#
+# The conf-generation function mkconf() below is a VERBATIM copy of the one in
+# /etc/init.d/S98bgw-5g-ap.  That is deliberate: the runtime conf this tool
+# writes must be byte-identical to the cold-boot conf S98 writes from the same
+# secret, otherwise a reboot would change the AP's bytes.  The report shows the
+# md5 comparison done on hardware (runtime conf == post-reboot S98 conf).
+#
+# rc: 0 ok / no-op, 1 usage or invalid argument (nothing changed),
+#     2 encrypted AP did not come up -> rolled back to OPEN, persistent file
+#       left unchanged, 3 lock timeout (another invocation is running),
+#     4 no such interface.
+# The audit log /data/system/bgw-wifi-enc.log records iface + mode + length +
+# rc only -- NEVER the passphrase.
+L=/opt/wifi/glibc/lib/ld-linux.so.3
+P=/opt/wifi/glibc/lib
+B=/opt/wifi/bin/hostapd.bin
+W=/opt/wifi/bin/wl
+D=/data/system
+SEC=$D/wifi-secret
+LOG=$D/bgw-wifi-enc.log
+LOCK=$D/.bgw-wifi-enc.lock
+
+note() {
+echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null
+}
+# keep the audit log small exactly like S98: rotate at 64 KiB, keep last 16 KiB
+rotate_log() {
+if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 65536 ]; then
+tail -c 16384 "$LOG" > "$LOG.tmp" 2>/dev/null && mv -f "$LOG.tmp" "$LOG"
+fi
+}
+usage() {
+cat >&2 <<EOF
+usage: bgw-wifi-enc status
+       bgw-wifi-enc set <wl2|wl0|wl1> <passphrase> [wpa3]
+       bgw-wifi-enc off <wl2|wl0|wl1|all>
+  wl2=2.4G BGW-2.4G   wl0=5.4G BGW-5.4G   wl1=5.8G BGW-5.8G
+  passphrase 8..63 chars; optional 'wpa3' = SAE + ieee80211w=1 (untested here)
+EOF
+}
+
+iface_ok() {
+case "$1" in wl0|wl1|wl2) return 0 ;; *) return 1 ;; esac
+}
+band_vars() {
+I=$1
+case "$I" in
+wl2) C=6;   M=g; S=BGW-2.4G ;;
+wl0) C=36;  M=a; S=BGW-5.4G ;;
+wl1) C=149; M=a; S=BGW-5.8G ;;
+esac
+F2=$D/hapd.$I.conf
+}
+
+# ---- netifd ownership (LuCI / /lib/netifd/wireless.uc v3.5) ----------------
+# When wireless.radioN.disabled=0 the custom netifd ucode module owns that band:
+# it writes /var/run/hostapd-radioN.conf and starts/respawns hostapd.bin itself.
+# In that case the vendor-conf restart path below MUST NOT run (it would put a
+# second hostapd on the same BSS); we write the uci keys the module reads and
+# let netifd regenerate the conf and restart the band (apply_band_uci below).
+radio_of()     { case "$1" in wl0) echo radio0 ;; wl1) echo radio1 ;; wl2) echo radio2 ;; esac; }
+uci_iface_of() { case "$1" in wl0) echo default_radio0 ;; wl1) echo default_radio1 ;; wl2) echo default_radio2 ;; esac; }
+netifd_owned() {                    # netifd_owned <iface>
+NO_R=$(radio_of "$1"); [ -n "$NO_R" ] || return 1
+[ "$(uci -q get wireless.$NO_R.disabled 2>/dev/null)" = 0 ] || return 1
+for NO_P in $(pgrep -f 'hostapd\.bin' 2>/dev/null); do
+grep -qa "hostapd-$NO_R.conf" /proc/$NO_P/cmdline 2>/dev/null && return 0
+done
+return 1
+}
+apply_band_uci() {                  # apply_band_uci <iface> <0|1> <pass> <w3>
+AU_I=$1; AU_ENC=$2; AU_PW=$3; AU_W3=$4
+AU_R=$(radio_of "$AU_I"); AU_S=$(uci_iface_of "$AU_I")
+[ -n "$AU_R" ] && [ -n "$AU_S" ] || return 2
+if [ "$AU_W3" = 1 ]; then
+note "$AU_I: WPA3-SAE is not supported on the netifd path -> unchanged"
+echo "bgw-wifi-enc: WPA3-SAE not supported while netifd owns $AU_I (use WPA2-PSK)" >&2
+return 1
+fi
+if [ "$AU_ENC" = 1 ]; then
+uci set wireless.$AU_S.encryption='psk2' || return 2
+uci set wireless.$AU_S.key="$AU_PW" || return 2
+else
+uci set wireless.$AU_S.encryption='none'
+uci -q delete wireless.$AU_S.key
+fi
+uci commit wireless || return 2
+sync
+note "$AU_I: netifd owns it -> uci wireless.$AU_S.encryption updated, network reload"
+ubus call network reload >/dev/null 2>&1
+AU_N=0
+while :; do
+AU_WS=$($W -i "$AU_I" wsec 2>/dev/null | tail -n 1 | tr -d ' \r')
+AU_BS=$($W -i "$AU_I" bss 2>/dev/null | tail -n 1 | tr -d ' \r')
+if [ "$AU_ENC" = 1 ]; then
+[ -n "$AU_WS" ] && [ "$AU_WS" != 0 ] && [ "$AU_BS" = up ] && return 0
+else
+[ "$AU_WS" = 0 ] && [ "$AU_BS" = up ] && return 0
+fi
+AU_N=$((AU_N+1)); [ $AU_N -ge 15 ] && break
+sleep 1
+done
+note "$AU_I: netifd path did not reach the wanted state (wsec=$AU_WS bss=$AU_BS)"
+return 2
+}
+
+# ---- BEGIN verbatim-from-S98bgw-5g-ap (mkconf) ----------------------------
+mkconf() {
+echo interface=$I > $F2
+echo driver=nl80211 >> $F2
+echo ssid=$S >> $F2
+echo hw_mode=$M >> $F2
+echo channel=$C >> $F2
+if [ "$1" = 1 ]; then
+echo wpa=2 >> $F2
+if [ "$W3" = 1 ]; then
+echo wpa_key_mgmt=SAE >> $F2
+echo ieee80211w=1 >> $F2
+else
+echo wpa_key_mgmt=WPA-PSK >> $F2
+fi
+echo rsn_pairwise=CCMP >> $F2
+printf 'wpa_passphrase=%s\n' "$PW" >> $F2
+else
+echo wpa=0 >> $F2
+fi
+echo auth_algs=1 >> $F2
+}
+# ---- END verbatim-from-S98bgw-5g-ap ---------------------------------------
+
+# sec_lookup <iface>: parse the secret EXACTLY like S98 (SPW/SW3/SNL globals).
+sec_lookup() {
+SI=$1; SPW=; SW3=; SNL=0
+[ -s "$SEC" ] || return 0
+SLN=$(while IFS= read -r l; do
+case "$l" in ''|'#'*) continue ;; esac
+case "$l" in "$SI":*) printf '%s' "$l"; break ;; esac
+done < "$SEC" 2>/dev/null)
+[ -n "$SLN" ] || return 0
+SPW=${SLN#"$SI":}
+case "$SPW" in *:wpa3) SW3=1; SPW=${SPW%:wpa3} ;; esac
+SPW=$(printf '%s\n' "$SPW" | { read -r x; printf '%s' "$x"; } 2>/dev/null)
+SNL=${#SPW}
+if [ "$SNL" -lt 8 ] || [ "$SNL" -gt 63 ]; then
+SPW=; SW3=; SNL=0
+fi
+}
+
+ap_pid() {                    # ap_pid <iface>: APID=<pid of its hostapd> or empty
+APID=
+for p in $(pgrep -f hostapd.bin 2>/dev/null); do
+grep -qa "hapd.$1.conf" /proc/$p/cmdline 2>/dev/null && APID=$p
+done
+[ -n "$APID" ]
+}
+kill_ap() {                   # SIGTERM, then WAIT until the dongle released the BSS
+# dhd needs the beacon to be gone before the next hostapd can set a new one;
+# a kill -9 / immediate restart leaves the BSS busy (beacon set -114) and can
+# wedge the driver.  The 2026-11-29 wifi-enc run proved SIGTERM + wait-for-bss
+# -down + 3 s is the sequence that works.
+ap_pid "$1" || return 0
+kill "$APID" 2>/dev/null
+n=0
+while kill -0 "$APID" 2>/dev/null; do
+n=$((n+1)); [ $n -ge 10 ] && { note "$1: hostapd $APID ignored SIGTERM"; return 1; }
+sleep 1
+done
+n=0
+while bssup "$1"; do
+n=$((n+1)); [ $n -ge 10 ] && { note "$1: BSS still up after hostapd exit"; return 1; }
+sleep 1
+done
+sleep 3
+return 0
+}
+bssup() {                     # bssup <iface>, same test as S98
+$W -i "$1" bss 2>/dev/null | grep -q 'up'
+}
+start_ap() {                  # same command line as S98's start()
+$L --library-path $P $B -B -f "$D/hapd-$I.log" "$F2"
+sleep 3
+}
+
+# apply_band <iface> <0|1> <passphrase> <w3 0|1>
+# No-op when the live conf already has the wanted bytes and the BSS is up.
+# The interface stays UP and IN br-lan the whole time: only its hostapd is
+# restarted (SIGTERM -> wait process gone -> wait BSS down -> 3 s -> start with
+# S98's exact -B command line).  No brctl/ip churn, no kill -9.
+# Returns 0 ok, 2 could not apply (and, for encryption, open was restored).
+apply_band() {
+AB_I=$1; AB_ENC=$2; AB_PW=$3; AB_W3=$4
+if netifd_owned "$AB_I"; then
+apply_band_uci "$AB_I" "$AB_ENC" "$AB_PW" "$AB_W3"
+return $?
+fi
+band_vars "$AB_I"
+PW=$AB_PW; W3=$AB_W3
+# compare wanted conf bytes against the live file (no restart if identical)
+TMPC=$D/.bgw-wifi-enc.$I.$$.conf
+F2=$TMPC
+if [ "$AB_ENC" = 1 ]; then PW=$AB_PW; W3=$AB_W3; else PW=; W3=; fi
+mkconf "$AB_ENC"
+WANT=$(md5sum "$TMPC" 2>/dev/null | cut -c1-32)
+rm -f "$TMPC"
+F2=$D/hapd.$I.conf
+GOT=$(md5sum "$F2" 2>/dev/null | cut -c1-32)
+if [ -n "$WANT" ] && [ "$WANT" = "$GOT" ] && bssup "$I"; then
+return 0
+fi
+if ! kill_ap "$I"; then
+note "$I: could not stop hostapd -> runtime unchanged"
+return 2
+fi
+F2=$D/hapd.$I.conf
+if [ "$AB_ENC" = 1 ]; then PW=$AB_PW; W3=$AB_W3; else PW=; W3=; fi
+mkconf "$AB_ENC"
+start_ap
+AB_RC=0
+n=0
+until bssup "$I"; do
+n=$((n+1)); [ $n -ge 3 ] && break; sleep 2
+done
+if [ "$AB_ENC" = 1 ]; then
+# wsec must be non-zero once WPA2/WPA3 is programmed, otherwise the AP is
+# "up" without encryption -- treat that as a failure and roll back.
+WS=$($W -i "$I" wsec 2>/dev/null | tail -n 1)
+if ! bssup "$I" || [ "${WS:-0}" = 0 ]; then
+note "$I: wpa=2 did not come up -> rollback to open (runtime)"
+kill_ap "$I"
+PW=; W3=
+mkconf 0
+start_ap
+n=0
+until bssup "$I"; do
+n=$((n+1)); [ $n -ge 3 ] && break; sleep 2
+done
+bssup "$I" || note "$I: open rollback AP still down"
+AB_RC=2
+fi
+else
+bssup "$I" || AB_RC=2
+fi
+return $AB_RC
+}
+
+# sec_rewrite <filter: iface|all> <new line or ""> -- keep comments and other
+# bands' (first) lines, drop all lines of the target band, dedupe repeated
+# <iface>: lines (S98 reads the FIRST match, so keeping the first is behaviour
+# preserving), then append the new line.  0600 + atomic mv.
+# If nothing but comments/blank lines would remain, delete the file entirely so
+# `off all` returns to the exact pre-feature baseline (no secret file).
+sec_rewrite() {
+SR_TMP=$SEC.tmp.$$
+: > "$SR_TMP" || return 1
+seen0=0; seen1=0; seen2=0
+if [ -f "$SEC" ]; then
+while IFS= read -r l || [ -n "$l" ]; do
+case "$l" in
+''|'#'*) printf '%s\n' "$l" >> "$SR_TMP"; continue ;;
+esac
+case "$l" in
+wl0:*|wl1:*|wl2:*) ;;
+*) printf '%s\n' "$l" >> "$SR_TMP"; continue ;;
+esac
+LI=${l%%:*}
+if [ "$1" = all ]; then continue; fi
+[ "$LI" = "$1" ] && continue
+case "$LI" in
+wl0) [ "$seen0" = 1 ] && continue; seen0=1 ;;
+wl1) [ "$seen1" = 1 ] && continue; seen1=1 ;;
+wl2) [ "$seen2" = 1 ] && continue; seen2=1 ;;
+esac
+printf '%s\n' "$l" >> "$SR_TMP"
+done < "$SEC"
+fi
+[ -n "$2" ] && printf '%s\n' "$2" >> "$SR_TMP"
+if ! grep -qvE '^(#|$)' "$SR_TMP" 2>/dev/null; then
+rm -f "$SR_TMP" "$SEC"
+return 0
+fi
+chmod 0600 "$SR_TMP" 2>/dev/null
+mv -f "$SR_TMP" "$SEC" || { rm -f "$SR_TMP"; return 1; }
+chmod 0600 "$SEC" 2>/dev/null
+return 0
+}
+
+# ---- commands --------------------------------------------------------------
+cmd_status() {
+printf '%-4s %-9s %-9s %s\n' iface ssid mode 'len wsec wpa_auth bss hostapd'
+for i in wl2 wl0 wl1; do
+band_vars "$i"
+sec_lookup "$i"
+if [ -z "$SPW" ]; then MODE=open; NLEN=0
+elif [ "$SW3" = 1 ]; then MODE=WPA3-SAE; NLEN=$SNL
+else MODE=WPA2-PSK; NLEN=$SNL
+fi
+WS=$($W -i "$i" wsec 2>/dev/null | tail -n 1)
+WA=$($W -i "$i" wpa_auth 2>/dev/null | tail -n 1)
+BS=$($W -i "$i" bss 2>/dev/null | tail -n 1)
+[ -n "$WS" ] || WS=n/a
+[ -n "$WA" ] || WA=n/a
+[ -n "$BS" ] || BS=n/a
+ap_pid "$i"; PID=${APID:--}
+printf '%-4s %-9s %-9s len=%-2s wsec=%-4s wpa_auth=%-6s bss=%-4s hostapd=%s\n' \
+"$i" "$S" "$MODE" "$NLEN" "$WS" "$WA" "$BS" "$PID"
+done
+if [ -f "$SEC" ]; then
+printf 'secret: %s (%s bytes, mode %s)\n' "$SEC" "$(wc -c < "$SEC")" "$(ls -l "$SEC" 2>/dev/null | cut -c1-10)"
+else
+printf 'secret: %s (absent -> all bands open on boot)\n' "$SEC"
+fi
+printf 'log:    %s\n' "$LOG"
+return 0
+}
+
+cmd_set() {
+CS_IF=$1; CS_PW=$2; CS_W3=${3:-}
+iface_ok "$CS_IF" || { echo "bgw-wifi-enc: bad iface '$CS_IF' (wl2|wl0|wl1)" >&2; return 1; }
+if [ -n "$CS_W3" ] && [ "$CS_W3" != wpa3 ]; then
+echo "bgw-wifi-enc: 3rd argument must be 'wpa3' (or omitted)" >&2; return 1
+fi
+if [ -z "$CS_PW" ]; then echo "bgw-wifi-enc: empty passphrase" >&2; return 1; fi
+CS_NL=${#CS_PW}
+if [ "$CS_NL" -lt 8 ] || [ "$CS_NL" -gt 63 ]; then
+echo "bgw-wifi-enc: passphrase length $CS_NL is not 8..63" >&2; return 1
+fi
+case "$CS_PW" in
+" "*|*" "|"	"*|*"	")
+echo "bgw-wifi-enc: passphrase must not start/end with blank" >&2; return 1 ;;
+*:wpa3)
+[ -n "$CS_W3" ] || { echo "bgw-wifi-enc: passphrase must not end in ':wpa3' (use the wpa3 argument)" >&2; return 1; } ;;
+esac
+if [ "$(printf '%s' "$CS_PW" | wc -l)" != 0 ]; then
+echo "bgw-wifi-enc: passphrase must not contain CR/LF" >&2; return 1
+fi
+if ! $W -i "$CS_IF" status >/dev/null 2>&1; then
+echo "bgw-wifi-enc: interface $CS_IF not present" >&2; return 4
+fi
+CS_W3V=0; [ -n "$CS_W3" ] && CS_W3V=1
+CS_LINE=$CS_IF:$CS_PW
+[ "$CS_W3V" = 1 ] && CS_LINE=$CS_LINE:wpa3
+rotate_log
+if apply_band "$CS_IF" 1 "$CS_PW" "$CS_W3V"; then
+sec_rewrite "$CS_IF" "$CS_LINE" || { echo "bgw-wifi-enc: cannot write $SEC" >&2; return 1; }
+sync
+if [ "$CS_W3V" = 1 ]; then
+note "$CS_IF: set wpa=2 SAE passlen=$CS_NL rc=0"
+echo "OK: $CS_IF now WPA3-SAE, passphrase length $CS_NL (persisted in $SEC)"
+else
+note "$CS_IF: set wpa=2 WPA2-PSK passlen=$CS_NL rc=0"
+echo "OK: $CS_IF now WPA2-PSK, passphrase length $CS_NL (persisted in $SEC)"
+fi
+cmd_status
+return 0
+fi
+note "$CS_IF: set failed -> rolled back to open rc=2"
+echo "ERROR: $CS_IF did not come up encrypted; rolled back to OPEN, $SEC unchanged" >&2
+cmd_status
+return 2
+}
+
+cmd_off() {
+CO_WANT=$1
+case "$CO_WANT" in
+all) CO_LIST="wl2 wl0 wl1" ;;
+wl0|wl1|wl2) CO_LIST=$CO_WANT ;;
+*) echo "bgw-wifi-enc: bad target '$CO_WANT' (wl2|wl0|wl1|all)" >&2; return 1 ;;
+esac
+CO_RC=0
+rotate_log
+for i in $CO_LIST; do
+if apply_band "$i" 0 "" 0; then
+note "$i: off -> wpa=0 (open) rc=0"
+else
+note "$i: off -> wpa=0 did not come up rc=2"
+CO_RC=2
+fi
+done
+sec_rewrite "$CO_WANT" "" || { echo "bgw-wifi-enc: cannot write $SEC" >&2; return 1; }
+sync
+if [ -f "$SEC" ]; then
+echo "OK: $CO_WANT off (open); other bands' lines kept in $SEC"
+else
+echo "OK: all bands open; $SEC removed (exact pre-feature baseline)"
+fi
+cmd_status
+return $CO_RC
+}
+
+# ---- serialise concurrent set/off (mkdir lock; busybox ash cannot `exec 9>`) --
+acquire_lock() {
+n=0
+while ! mkdir "$LOCK.d" 2>/dev/null; do
+# stale lock: owner pid is gone (crash left the dir behind)
+if [ -f "$LOCK.d/pid" ]; then
+LP=$(cat "$LOCK.d/pid" 2>/dev/null)
+[ -n "$LP" ] && ! kill -0 "$LP" 2>/dev/null && rm -rf "$LOCK.d" && continue
+fi
+n=$((n+1))
+[ $n -ge 120 ] && { echo "bgw-wifi-enc: busy (lock timeout, $LOCK.d)" >&2; return 3; }
+sleep 1
+done
+echo $$ > "$LOCK.d/pid"
+return 0
+}
+release_lock() { rm -rf "$LOCK.d"; }
+
+# ---- main ------------------------------------------------------------------
+case "${1:-}" in
+status) cmd_status; exit $? ;;
+set)
+[ $# -ge 3 ] && [ $# -le 4 ] || { usage; exit 1; }
+acquire_lock || exit 3
+trap 'release_lock' EXIT INT TERM
+cmd_set "$2" "$3" "${4:-}"; exit $? ;;
+off)
+[ $# -eq 2 ] || { usage; exit 1; }
+acquire_lock || exit 3
+trap 'release_lock' EXIT INT TERM
+cmd_off "$2"; exit $? ;;
+''|-h|--help|help) usage; exit 0 ;;
+*) usage; exit 1 ;;
+esac

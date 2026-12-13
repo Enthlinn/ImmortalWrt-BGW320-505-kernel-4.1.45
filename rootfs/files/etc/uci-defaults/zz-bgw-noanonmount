@@ -1,0 +1,16 @@
+#!/bin/sh
+# zz-bgw-noanonmount (task-56 v5): runs LAST among /etc/uci-defaults (zz- prefix
+# sorts after 99-*, so it wins over ImmortalWrt's 11-anonmount, removed here).
+# Hard-disables anonymous/auto mounting: the hotplug path
+# (/etc/hotplug.d/block/10-mount -> /sbin/block hotplug) is gated by
+# fstab.@global[0].anon_mount, and 11-anonmount used to set it to 1 on first
+# boot. Idempotent; every uci call is -q with || true so the script is safe
+# even when invoked under set -e and when sections are missing.
+uci -q set fstab.@global[0].anon_mount=0 || true
+uci -q set fstab.@global[0].auto_mount=0 || true
+if uci -q get system.@imm_init[0] >/dev/null 2>&1; then
+	uci -q set system.@imm_init[0].anon_mount=0 || true
+fi
+uci -q commit fstab || true
+uci -q commit system || true
+exit 0

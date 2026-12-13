@@ -1,0 +1,20 @@
+--- a/src/emf_include/emf/emf/emfc_export.h
++++ b/src/emf_include/emf/emf/emfc_export.h
+@@ -141,6 +141,17 @@
+ 
+ 	/* Function called to unregister hooks into the bridge */
+ 	int32   (*hooks_unregister_fn)(void *wrapper);
++#if defined(DHD17_PORT_WLMCAST_HOOKS) && !defined(DSLCPE)
++	/* Port addition (work/hnd17-port, hnd17-stageB-report.md): impl87's
++	 * BCM_NBUFF_WLMCAST path registers these two EMF callbacks; the 4.1 SDK
++	 * declares them only in its DSLCPE variant.  APPENDED after the common
++	 * fields, so every offset wlemf.ko (built without DSLCPE) reads -
++	 * forward_fn/sendup_fn/hooks_register_fn/hooks_unregister_fn - is
++	 * unchanged; wlemf simply ignores the two extra slots.
++	 */
++	void  *(*hooks_get_fn)(int cmd, void *p, void *p1, void *p2);
++	int32   (*stall_sta_check_fn)(void *wrapper, void *p, uint32 mgrp_ip);
++#endif
+ } emfc_wrapper_t;
+ 
+ struct emfc_info;

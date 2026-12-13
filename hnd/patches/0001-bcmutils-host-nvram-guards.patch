@@ -1,0 +1,20 @@
+--- a/src/shared/bcmutils.c
++++ b/src/shared/bcmutils.c
+@@ -29,7 +29,7 @@
+ #include <osl.h>
+ #include <bcm_math.h>
+ #include <bcmutils.h>
+-#if !defined(BCMDONGLEHOST) || defined(BCMNVRAM)
++#if !defined(BCMDONGLEHOST) || defined(BCMNVRAM) || defined(BCM_ROUTER_DHD)
+ #include <siutils.h>
+ #include <bcmnvram.h>
+ #endif
+@@ -113,7 +113,7 @@
+ 
+ #ifdef BCMDRIVER
+ 
+-#if !defined(BCMDONGLEHOST)
++#if !defined(BCMDONGLEHOST) || defined(BCM_ROUTER_DHD)
+ /* Forward declarations */
+ char * getvar_internal(char *vars, const char *name);
+ int getintvar_internal(char *vars, const char *name);

@@ -1,0 +1,96 @@
+--- a/src/wl_sys/wl_cfg80211.c
++++ b/src/wl_sys/wl_cfg80211.c
+@@ -12665,6 +12665,10 @@
+ #else
+ 	struct ieee80211_channel *chan;
+ #endif /* WL_CFG80211_STRICT */
++#if defined(DHD17_PORT_APBW)
++	/* set when dhd_ap_chanspec replaced the 20 MHz chanspec below */
++	bool apbw_hit = FALSE;
++#endif /* DHD17_PORT_APBW */
+ 
+ 	WL_DBG(("Enter \n"));
+ #if defined(SUPPORT_RANDOM_MAC)
+@@ -12741,6 +12745,33 @@
+ 		goto fail;
+ 	}
+ 
++#if defined(DHD17_PORT_APBW)
++	/*
++	 * The vendor hostapd cannot express a width (its 2.7 build has no
++	 * ieee80211n/ac/ax, vht_oper_chwidth or he_oper_chwidth), so cfg80211
++	 * hands us a plain 20 MHz chandef although the dongle supports
++	 * 36/160, 100/160, 149/80.  dhd_ap_chanspec pins the real chanspec per
++	 * interface; only an explicit 20 MHz/no-width request is overridden and
++	 * only for interfaces present in the parameter (empty = off).
++	 */
++	if (dhd17_ap_bw_enabled() &&
++	    (info->chandef.width == NL80211_CHAN_WIDTH_20_NOHT ||
++	     info->chandef.width == NL80211_CHAN_WIDTH_20) &&
++	    CHSPEC_IS20(chspec)) {
++		unsigned int ov_cs = 0;
++
++		if (dhd17_ap_bw_lookup(dev->name, &ov_cs) == 0) {
++			apbw_hit = TRUE;
++			printf("dhd17_ap_bw: %s SET_CHANNEL %d -> chanspec 0x%04x (%s override, was %s)\n",
++			       dev->name,
++			       ieee80211_frequency_to_channel(info->chandef.chan->center_freq),
++			       ov_cs, dhd17_ap_bw_name(ov_cs),
++			       dhd17_ap_bw_name((unsigned int)chspec));
++			chspec = (chanspec_t)ov_cs;
++		}
++	}
++#endif /* DHD17_PORT_APBW */
++
+ 	err = wldev_iovar_setint(dev, "chanspec", chspec);
+ 	if (err < 0) {
+ 		WL_ERR(("Failed to change chanspec to 0x%04x: err=%d\n", chspec, err));
+@@ -12798,12 +12829,48 @@
+ 
+ 	WL_DBG(("** AP/GO Created **\n"));
+ 
++#if defined(DHD17_PORT_APBW)
++	if (apbw_hit) {
++		s32 back_cs = 0;
++
++		if (wldev_iovar_getint(dev, "chanspec", &back_cs) == 0)
++			printf("dhd17_ap_bw: %s AP up, dongle chanspec 0x%04x (%s)\n",
++			       dev->name, (unsigned int)back_cs,
++			       dhd17_ap_bw_name((unsigned int)back_cs));
++	}
++#endif /* DHD17_PORT_APBW */
++
+ #ifdef WL_CFG80211_ACL
+ 	/* Enforce Admission Control. */
+ 	if ((err = wl_cfg80211_set_mac_acl(wiphy, dev, info->acl)) < 0) {
+ 		WL_ERR(("Set ACL failed\n"));
+ 	}
+ #endif /* WL_CFG80211_ACL */
++#if defined(DHD17_PORT_APBW)
++	/*
++	 * Optional: keep hostapd's 20 MHz HT/VHT/HE IEs from contradicting the
++	 * chanspec we just forced.  Off unless dhd_ap_bw_strip_ie=1|2.
++	 */
++	if (apbw_hit && dhd17_ap_bw_strip_ie_level() > 0) {
++		int lvl = dhd17_ap_bw_strip_ie_level();
++		int d_head = 0, d_tail = 0;
++		u8 *head = (u8 *)(unsigned long)info->beacon.head;
++		u8 *tail = (u8 *)(unsigned long)info->beacon.tail;
++
++		if (head && info->beacon.head_len > 0) {
++			info->beacon.head_len = (u32)dhd17_ap_bw_ie_strip(head,
++				(int)info->beacon.head_len, lvl, &d_head);
++		}
++		if (tail && info->beacon.tail_len > 0) {
++			info->beacon.tail_len = (u32)dhd17_ap_bw_ie_strip(tail,
++				(int)info->beacon.tail_len, lvl, &d_tail);
++		}
++		if (d_head + d_tail)
++			printf("dhd17_ap_bw: %s stripped %d+%d IE(s) from beacon head/tail (level %d)\n",
++			       dev->name, d_head, d_tail, lvl);
++	}
++#endif /* DHD17_PORT_APBW */
++
+ 	/* Set IEs to FW */
+ 	if ((err = wl_cfg80211_set_ies(dev, &info->beacon, bssidx)) < 0)
+ 		WL_ERR(("Set IEs failed \n"));

@@ -1,0 +1,85 @@
+#!/bin/sh
+# /sbin/firstboot -- task-72 (v12, rev v13/m11927)
+# Replaces the upstream firstboot (which delegates to /sbin/factoryreset, an
+# fstools binary that wants a rootfs_data volume this box does not have).
+#
+# v12 overlay lives on p14: /tmp/.bgw-p14/overlay/slot{1,2}/{upper,work}
+# (per-slot uppers; bgw-overlay also bind-mounts p14 at /data, see
+# /lib/bgw-overlay.sh). Reset = empty BOTH slots' upper+work; the backing ext4
+# (scratchpad, system/, everything CFE reads) is preserved, so the system comes
+# back with exactly the config that shipped in the squashfs image.
+#
+# v13 change: the wipe is NO LONGER done here on the live overlay -- deleting a
+# mounted overlay's upperdir leaves the running system half-configured. Instead
+# a request marker is parked on p14 (/tmp/.bgw-p14/.factory-reset-requested) and
+# /lib/bgw-overlay.sh performs the wipe in preinit of the next boot, before the
+# overlay is mounted, which is atomic w.r.t. boot.
+#
+# Interface (LuCI's System -> Backup / Flash Firmware -> "Perform reset" button
+# runs exactly this): /sbin/firstboot -r -y
+#   -r  reboot when the reset has been scheduled (LuCI waits for reconnect)
+#   -y  assume yes (no prompt; kept for the upstream CLI contract)
+#   -f  accepted and ignored (force)
+# Exit: 0 scheduled, 1 refused (no p14 overlay / p14 not ext4 / marker failed).
+
+REBOOT=0
+for a in "$@"; do
+	case "$a" in
+	-r|--reboot) REBOOT=1 ;;
+	-y|--yes) ;;
+	-f|--force) ;;
+	-h|--help) echo "usage: firstboot [-r] [-y]"; exit 0 ;;
+	"") ;;
+	*) echo "firstboot: unknown argument '$a'" >&2; exit 1 ;;
+	esac
+done
+
+kmsg() { echo "firstboot: $1" > /dev/kmsg 2>/dev/null; echo "firstboot: $1" >&2; }
+
+MODE=$(cat /tmp/.bgw-overlay-mode 2>/dev/null)
+[ -n "$MODE" ] || MODE=unset
+case "$MODE" in
+p14) ;;
+tmpfs)
+	kmsg "overlay is volatile (tmpfs); nothing to reset"
+	exit 1
+	;;
+*)
+	kmsg "overlay state unknown ('$MODE'); refusing"
+	exit 1
+	;;
+esac
+
+P14=/tmp/.bgw-p14
+grep -q " $P14 " /proc/mounts || { kmsg "$P14 not mounted"; exit 1; }
+grep -q " $P14 ext4 " /proc/mounts || { kmsg "$P14 is not ext4"; exit 1; }
+
+REQ="$P14/.factory-reset-requested"
+if ! printf 'version=1\nmode=$MODE\nepoch=$(date +%s 2>/dev/null)\n' > "$REQ" 2>/dev/null; then
+	kmsg "could not write $REQ"
+	exit 1
+fi
+sync
+kmsg "factory reset scheduled: both slot uppers will be wiped in preinit of the next boot"
+
+if [ "$REBOOT" = 1 ]; then
+	kmsg "rebooting now"
+	sync
+	sleep 1
+	reboot -f 2>/dev/null
+	# busybox reboot(8) can return before the kernel tears the box down, and
+	# this kernel has no /proc/sysrq-trigger (CONFIG_MAGIC_SYSRQ is off), so a
+	# sysrq fallback is impossible. Ask init to shut down, then exit QUIETLY:
+	# LuCI's "Erasing..." modal only waits for the reconnect, and a bogus
+	# "reboot failed" + exit 1 in the modal is pure noise (m12056).
+	sync
+	if [ -w /proc/sysrq-trigger ]; then
+		echo b > /proc/sysrq-trigger 2>/dev/null
+	else
+		kill -TERM 1 2>/dev/null
+	fi
+	sleep 3
+	exit 0
+fi
+echo "firstboot: reset scheduled; reboot to apply"
+exit 0

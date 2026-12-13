@@ -1,0 +1,18 @@
+
+# Automatically generated file -- do not modify manually
+
+
+$(info READING AG MAKEFILE)
+
+$(eval $(call LN_RULE_AG, CONFIG_BCM_LPORT_SERDES, broadcom/char/lport_serdes, $(LN_NAME)))
+$(eval $(call LN_RULE_AG, CONFIG_BCM_BUZZZ, broadcom/char/buzzz, $(LN_NAME)))
+$(eval $(call LN_RULE_AG, CONFIG_BCM_PON_DRV, broadcom/char/pon_drv, $(LN_NAME)))
+$(eval $(call LN_RULE_AG, CONFIG_BCM_MCAST, opensource/char/mcast, $(LN_NAME)))
+$(eval $(call LN_RULE_AG, CONFIG_BCM_SPU, opensource/char/spudd, $(LN_NAME)))
+$(eval $(call LN_RULE_AG, CONFIG_BCM_PDC, opensource/char/pdc, $(LN_NAME)))
+$(eval $(call LN_RULE_AG, CONFIG_BCM_CRYPTODEV, opensource/char/cryptodev, $(LN_NAME)))
+$(eval $(call LN_RULE_AG, CONFIG_BCM_CRYPTOFLOW_TDRV, opensource/char/tzdrv/cryptoflow_tdrv, $(LN_NAME)))
+$(eval $(call LN_RULE_AG, CONFIG_BCM_CPULOAD_TDRV, opensource/char/tzdrv/cpuload_tdrv, $(LN_NAME)))
+$(eval $(call LN_RULE_AG, CONFIG_BCM_ASTRA_TDRV, opensource/char/tzdrv/astra_tdrv, $(LN_NAME)))
+$(eval $(call LN_RULE_AG, CONFIG_BCM_ASTRA_DRV, opensource/char/tzdrv/bcm_astra, $(LN_NAME)))
+$(eval $(call LN_RULE_AG, CONFIG_BCM_TZIOC_TDRV, opensource/char/tzdrv/tzioc_tdrv, $(LN_NAME)))

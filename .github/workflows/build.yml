@@ -1,0 +1,152 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Kernel: Linux 4.1.45 for BGW320-505 (BCM96858), built with the kernel.org
+  # nolibc aarch64 gcc 5.5.0 toolchain.  Runs on every push/PR.
+  # ---------------------------------------------------------------------------
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev xz-utils curl ca-certificates
+
+      - name: fetch aarch64 gcc 5.5.0 nolibc toolchain
+        run: ./scripts/fetch-toolchain.sh
+
+      - name: show toolchain
+        run: |
+          ./.toolchain/gcc-5.5.0-nolibc/aarch64-linux/bin/aarch64-buildroot-linux-gnu-gcc --version | head -1
+          ls -l .toolchain/hostlibs/usr/lib/x86_64-linux-gnu/
+
+      - name: build Image + dtbs
+        run: ./scripts/build-kernel.sh Image dtbs
+
+      - name: build identity (compare with the board's uname -a)
+        run: |
+          cat kernel/include/generated/compile.h
+          echo
+          echo "board runs: Linux BGW320-505 4.1.45 #168 SMP PREEMPT Sun Nov 29 07:17:53 CST 2026 aarch64"
+          strings -a kernel/vmlinux | grep -m1 '^Linux version'
+          echo "Image: $(stat -c%s kernel/arch/arm64/boot/Image) bytes"
+          sha256sum kernel/arch/arm64/boot/Image
+
+      - name: upload kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-4.1.45-bgw320-505
+          path: |
+            out/Image
+            out/*.dtb
+            out/vmlinux.bin
+            out/vmlinux.lz.raw
+            out/vmlinux.stripped
+            kernel/include/generated/compile.h
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Rootfs image: ImmortalWrt 25.12 (armsr/armv8) from source + the device
+  # overlay in rootfs/ + the pinned 4.1.45 module set, assembled into the
+  # 201,326,592 byte squashfs slot image.
+  #
+  # This needs a 15-20 GB build tree and 1-3 hours, so it is manual-only.
+  # NOTE: the base rootfs sha256 gate in rootfs/scripts/build-image.sh pins the
+  # *official* 25.12.2 release tarball; a self-built base is different, so the
+  # gate is fed the sha256 computed in this run (BGW_BASE_SHA256) and the md5
+  # expectation is disabled (BGW_EXPECT_MD5="") -- the image is not expected to
+  # be byte-identical to the release, only tree-equivalent.
+  # ---------------------------------------------------------------------------
+  rootfs-image:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gettext git \
+            libncurses-dev libssl-dev python3 python3-setuptools python3-pip \
+            rsync swig unzip zip zlib1g-dev file wget curl \
+            libelf-dev libxml-parser-perl lzma squashfs-tools \
+            subversion mercurial ecj fastjar java-propose-classpath
+
+      - name: clone ImmortalWrt at the pinned commit
+        run: |
+          anchor=$(sed -n 's/^commit = //p' rootfs/upstream-anchor.txt)
+          echo "anchor=$anchor"
+          git init -q immortalwrt
+          cd immortalwrt
+          git remote add origin https://github.com/immortalwrt/immortalwrt
+          git fetch -q --depth 1 origin "$anchor"
+          git checkout -q FETCH_HEAD
+          git rev-parse HEAD
+          cp feeds.conf.default feeds.conf
+
+      - name: feeds
+        working-directory: immortalwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: apply device config
+        working-directory: immortalwrt
+        run: |
+          cp "$GITHUB_WORKSPACE/rootfs/seed-armsr-armv8.config" .config
+          cat "$GITHUB_WORKSPACE/rootfs/base-overrides.config" >> .config
+          make defconfig
+          grep -E '^CONFIG_TARGET_(armsr|BOARD|SUBTARGET|PROFILE)' .config
+
+      - name: build world
+        working-directory: immortalwrt
+        run: |
+          make -j"$(nproc)" world
+          ls -l bin/targets/armsr/armv8/
+
+      - name: assemble slot image
+        run: |
+          base=$(ls immortalwrt/bin/targets/armsr/armv8/*rootfs.tar.gz | head -1)
+          echo "base=$base"
+          sha=$(sha256sum "$base" | cut -d' ' -f1)
+          echo "base sha256=$sha"
+          cd rootfs
+          BGW_BASE_SHA256="$sha" BGW_EXPECT_MD5="" BGW_PROFILE=sanitized \
+            ./scripts/build-image.sh --base "$GITHUB_WORKSPACE/$base" --out-dir "$GITHUB_WORKSPACE/out-rootfs"
+
+      - name: upload rootfs image
+        uses: actions/upload-artifact@v4
+        with:
+          name: rootfs-image-201326592
+          path: |
+            out-rootfs/*.img
+            out-rootfs/BUILD-INFO.txt
+          if-no-files-found: error

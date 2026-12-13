@@ -1,0 +1,118 @@
+#!/bin/sh
+# /usr/sbin/bgw-eth0-lan  status|on|off|apply
+# Use the original eth0 (GBE port) as a LAN port inside br-lan.
+# Only meaningful when the SFP/AE mode is active (sfp0 owns the WAN role);
+# in gbe mode eth0 IS the WAN port and this toggle refuses to act.
+#
+# SAFETY: on the bench, eth0 and the SFP cage can sit on the same L2.
+# Bridging eth0 into br-lan then leaks br-lan DHCP onto that network.
+# Enabling is therefore refused unless it is provably safe, or a human
+# opts in with: touch /data/allow_eth0_lan
+CFG=/etc/config/bgw_wanopt
+MODEF=/data/bgw-wan-mode
+GUARD=/data/allow_eth0_lan
+BR=br-lan
+IF=eth0
+WANIF=sfp0
+
+mode()     { tr -d '\r\n' < "$MODEF" 2>/dev/null; }
+cfgval()   { uci -q get bgw_wanopt.settings.eth0_as_lan 2>/dev/null; }
+is_ae()    { case "$(mode)" in wan-ae*|lan-ae*) return 0;; *) return 1;; esac; }
+# carrier: 1 = link up, 0 = link down, - = unknown/unreadable
+carrier()  { c=$(cat "/sys/class/net/$1/carrier" 2>/dev/null); [ "$c" = "1" ] && echo 1 || { [ "$c" = "0" ] && echo 0 || echo -; }; }
+# members from sysfs (robust; brctl columns are messy)
+brports()  { ls /sys/class/net/"$BR"/brif/ 2>/dev/null | tr '\n' ' ' | sed 's/ *$//'; }
+in_br()    { [ -e "/sys/class/net/$BR/brif/$IF" ] && echo 1 || echo 0; }
+dev_idx()  {
+  uci -q show network 2>/dev/null | \
+    sed -n "s/^network\.\(@device\[[0-9]*\]\)\.name='\{0,1\}br-lan'\{0,1\}\$/\1/p" | head -1
+}
+
+# Allow only when provably safe (or explicitly opted in).
+safe_to_enable() {
+  [ -f "$GUARD" ] && { echo "guard: bypassed by $GUARD"; return 0; }
+  sfc=$(carrier "$WANIF"); e0c=$(carrier "$IF")
+  if [ "$sfc" != "1" ]; then
+    echo "guard: $WANIF has no link (carrier=$sfc) -> cannot share an L2 with $IF, OK"
+    return 0
+  fi
+  if [ "$e0c" = "0" ]; then
+    echo "guard: $IF has no link (carrier=0) -> nothing to bridge right now, OK"
+    return 0
+  fi
+  echo "REFUSED: $WANIF carrier=$sfc and $IF carrier=$e0c."
+  echo "Both links are up (or unreadable), so they may share one L2:"
+  echo "  br-lan DHCP would then reach that network, and L2 learning can go wrong."
+  echo "Fix: unplug eth0, or move its cable to the LAN side."
+  echo "Opt in anyway (you accept the risk): touch $GUARD"
+  return 1
+}
+
+uci_add_if() {
+  _d=$(dev_idx); [ -z "$_d" ] && { echo "uci_add_if: br-lan device section not found"; return 1; }
+  _p=$(uci -q get "network.$_d.ports" 2>/dev/null)
+  echo "$_p" | tr ' ' '\n' | grep -qx "$IF" && return 0
+  if [ -z "$_p" ]; then uci set "network.$_d.ports=$IF"; else uci set "network.$_d.ports=$(echo $_p) $IF"; fi
+  uci commit network && echo "uci: added $IF to $_d.ports"
+}
+uci_del_if() {
+  _d=$(dev_idx); [ -z "$_d" ] && return 0
+  _p=$(uci -q get "network.$_d.ports" 2>/dev/null)
+  echo "$_p" | tr ' ' '\n' | grep -qx "$IF" || return 0
+  _n=$(echo "$_p" | tr ' ' '\n' | grep -vx "$IF" | tr '\n' ' ' | sed 's/ *$//')
+  uci set "network.$_d.ports=$_n"
+  uci commit network && echo "uci: removed $IF from $_d.ports"
+}
+set_cfg() {
+  [ -f "$CFG" ] || printf "config settings 'settings'\n\toption eth0_as_lan '0'\n" > "$CFG"
+  uci set "bgw_wanopt.settings.eth0_as_lan=$1" 2>/dev/null
+  uci commit bgw_wanopt 2>/dev/null
+}
+
+do_enable() {
+  uci_add_if
+  case " $(brports) " in
+    *" $IF "*) : ;;
+    *) brctl addif "$BR" "$IF" 2>/dev/null && echo "runtime: added $IF to $BR" ;;
+  esac
+  echo "enabled=1"
+}
+# off is unconditional: never leave a stray port in the bridge
+do_disable() {
+  brctl delif "$BR" "$IF" 2>/dev/null && echo "runtime: removed $IF from $BR"
+  uci_del_if
+  echo "enabled=0"
+}
+
+apply() {
+  _cfg=$(cfgval); [ -z "$_cfg" ] && _cfg=0
+  if ! is_ae; then
+    do_disable >/dev/null 2>&1
+    echo "blocked_by_mode=1 (mode=$(mode): eth0 is the WAN port here)"
+    return 0
+  fi
+  if [ "$_cfg" = "1" ]; then
+    # persisted state: trust it (a human already opted in via 'on'/LuCI)
+    do_enable
+  else
+    do_disable
+  fi
+}
+
+case "$1" in
+  status)
+    echo "mode=$(mode)"
+    echo "ae=$(is_ae && echo 1 || echo 0)"
+    echo "cfg=$(cfgval)"
+    echo "eth0_in_bridge=$(in_br)"
+    echo "eth0_carrier=$(carrier "$IF")"
+    echo "eth0_speed=$(cat /sys/class/net/$IF/speed 2>/dev/null)"
+    echo "sfp0_carrier=$(carrier "$WANIF")"
+    echo "guard=$([ -f "$GUARD" ] && echo bypassed || echo active)"
+    echo "br_ports=$(brports | tr '\n' ' ' | sed 's/ *$//')"
+    ;;
+  on)    safe_to_enable || exit 2; set_cfg 1; do_enable ;;
+  off)   set_cfg 0; do_disable ;;
+  apply) apply ;;
+  *) echo "usage: $0 status|on|off|apply"; exit 1 ;;
+esac

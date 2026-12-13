@@ -1,0 +1,13 @@
+# BGW320-505 —— eth0 当 LAN 口用的持久化开关。
+#
+# 读写方（必须与键名/类型完全一致，否则脚本读到空值会当成 0）：
+#   /usr/sbin/bgw-eth0-lan   uci -q get bgw_wanopt.settings.eth0_as_lan
+#                            uci set bgw_wanopt.settings.eth0_as_lan=0|1
+#   /etc/init.d/bgw-eth0lan  (S95) 启动时调用 bgw-eth0-lan apply
+#   LuCI admin/network/bgw_eth0lan → 工具底层的 on/off
+#
+# 默认 0 = 不启用（eth0 保持 WAN 口角色）。只有在 AE/SFP 模式
+# （/data/bgw-wan-mode = wan-ae*/lan-ae*，WAN 由 sfp0 承担）下 apply 才会真正
+# 把 eth0 划进 br-lan；gbe 模式下 apply 会强制 disable 并打 blocked_by_mode=1。
+config settings 'settings'
+	option eth0_as_lan '0'

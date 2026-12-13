@@ -1,0 +1,62 @@
+--- a/src/wl_sys/wl_cfg80211.c
++++ b/src/wl_sys/wl_cfg80211.c
+@@ -816,7 +816,7 @@
+ #endif /* WLTDLS */
+ static s32 wl_notify_country_code_change(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *cfgdev,
+ 	const wl_event_msg_t *e, void *data);
+-#if defined(WL_SAE)
++#if defined(WL_SAE) && (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0))
+ static s32 wl_notify_start_auth(struct bcm_cfg80211 *cfg,
+         bcm_struct_cfgdev *cfgdev, const wl_event_msg_t *e, void *data);
+ static s32 wl_cfg80211_external_auth(struct wiphy *wiphy,
+@@ -13808,9 +13808,9 @@
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 18, 0))
+ 	.set_ap_chanwidth = wl_cfg80211_set_ap_chanwidth,
+ #endif
+-#ifdef WL_SAE
++#if defined(WL_SAE) && (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0))
+ 	.external_auth = wl_cfg80211_external_auth,
+-#endif /* WL_SAE */
++#endif /* WL_SAE && LINUX_VERSION_CODE >= 4.17 */
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0))
+ 	.get_channel = wl_cfg80211_get_channel,
+ #endif
+@@ -14546,7 +14546,7 @@
+ 	return false;
+ }
+ 
+-#if defined(WL_SAE)
++#if defined(WL_SAE) && (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0))
+ static s32
+ wl_notify_start_auth(struct bcm_cfg80211 *cfg,
+                      bcm_struct_cfgdev *cfgdev, const wl_event_msg_t *e, void *data)
+@@ -14571,7 +14571,7 @@
+ 
+ 	return BCME_OK;
+ }
+-#endif /* WL_SAE */
++#endif /* WL_SAE && LINUX_VERSION_CODE >= 4.17 */
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0))
+ static s32
+ wl_dfs_cac_notify_status(struct bcm_cfg80211 *cfg,
+@@ -17522,9 +17522,9 @@
+ #if defined(WLFBT)
+ 	cfg->evt_handler[WLC_E_FBT] = wl_notify_fbt_event;
+ #endif /* WLFBT */
+-#ifdef WL_SAE
++#if defined(WL_SAE) && (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0))
+ 	cfg->evt_handler[WLC_E_START_AUTH] = wl_notify_start_auth;
+-#endif /* WL_SAE */
++#endif /* WL_SAE && LINUX_VERSION_CODE >= 4.17 */
+ 	cfg->evt_handler[WLC_E_PWR_SAVE_SYNC] = wl_cfg80211_sync_power_mode;
+ 	cfg->evt_handler[WLC_E_BAND_CHANGE] = wl_cfg80211_band_change;
+ }
+@@ -25514,7 +25514,7 @@
+ }
+ #endif
+ 
+-#ifdef WL_SAE
++#if defined(WL_SAE) && (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0))
+ /** Called by the cfg80211 framework */
+ static s32
+ wl_cfg80211_external_auth(struct wiphy *wiphy,

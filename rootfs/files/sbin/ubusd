@@ -1,0 +1,10 @@
+#!/bin/sh
+# procd spawns /sbin/ubusd by absolute path (state.c:129), no init.d hook.
+# ubusd calls getrandom(GRND_INSECURE) (ubusd_id.c:42); vendor 4.1.51
+# random.c:1526 returns -EINVAL => ubusd rejects every client => procd hangs
+# at "- ubus -" forever (measured, task-27/31). Primary fix is
+# /etc/ld.so.preload (covers ubusd AND odhcpd, odhcpd.c:562); this wrapper is
+# belt-and-suspenders.
+LD_PRELOAD=/lib/libfixrng.so
+export LD_PRELOAD
+exec /sbin/ubusd.real "$@"

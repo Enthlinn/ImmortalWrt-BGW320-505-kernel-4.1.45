@@ -1,0 +1,5 @@
+#!/bin/sh
+case "$1" in
+	-v11ac|-v11r|-v11ax|-v11k) exit 0 ;;
+esac
+exec /opt/wifi/glibc/lib/ld-linux.so.3 --library-path /opt/wifi/glibc/lib /opt/wifi/bin/hostapd.bin "$@"
