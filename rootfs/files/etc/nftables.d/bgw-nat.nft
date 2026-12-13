@@ -1,0 +1,130 @@
+# BGW320-505 路由模式：WAN = eth0(1G GPHY, gbe/lan-ae*) 或 sfp0(SFP AE, wan-ae/wan-ae25)，br-lan = LAN
+# 由 /etc/init.d/S21bgw-nat 在 S20network 之后加载。
+# 手工应用： nft -f /etc/nftables.d/bgw-nat.nft
+# 查看：     nft list ruleset
+# 清空：     nft flush ruleset
+#
+# ★★ 关键坑（2026-11-28 实测，内核 4.1.45，#164）：
+#   `table ip nat` 里那条**空的 prerouting 链不是装饰，是必需的**。
+#   本内核的 nft_chain_nat_ipv4 是「按链注册 hook」的：只有在该 hook 上真的存在
+#   一条 type nat 的链时，它才会调用 nf_nat_ipv4_register_fn() 去注册反向映射钩子。
+#   如果只写 postrouting(masquerade)、不写 prerouting，则：
+#     * 出方向 SNAT 正常（源地址确实被改写）；
+#     * 回程包**不会被反向翻译回内网地址**，而是以「目的 = WAN 口地址」直接进本机
+#       协议栈被丢掉 ⇒ 表现为「NAT 一条不通、ping 100% 丢包」，且 conntrack 里
+#       看起来还有 NAT 绑定（回程 tuple dst=.WAN），极易误判成下游防火墙问题。
+#   实测证据：加链前 对端设备 ping 192.0.2.4 = 0/5，板子自身 Icmp InEchoReps +5；
+#             加链后 = 5/5，InEchoReps 不变。
+#   ⇒ 以后改这个文件，prerouting 链必须保留（可以只有 policy accept、不写规则）。
+#
+# ★★ IPv6/NAT66（2026-12-03 加）：
+#   br-lan 用 ULA fd00:1::/64（局域网前缀），WAN 侧与上游同在
+#   2409:8a28:a8a0:29d0::/64，br-lan 是另一段 L2，直接切上游前缀回程不通，
+#   所以走 ULA + NAT66：出 WAN 时把 fd00::/8 源地址 masquerade 成 WAN 全局地址。
+#   ip6 nat 同样保留一条空的 prerouting 链（与 IPv4 同一内核机制，de-SNAT 靠它）。
+#   ip6 filter 的 forward policy accept 即放行 br-lan<->WAN 转发；下面几条显式
+#   accept 只为计数/核对（不会误 drop）。
+#
+# ★★ v20 (2026-12-03) 接口改名 + input 收紧：
+#   1) SFP 口的系统内名字由 eth5 改成 sfp0（S19bgw-ae 建出后 ip link rename）。
+#      本文件所有 `oifname "eth5"` / `iifname "eth5"` 都改成 "sfp0"。
+#   2) 新增 **input 链，policy drop**：默认不许任何人从 WAN 侧主动访问本机
+#      （ssh / LuCI / telnet 全拒）。放行项只有：
+#        * loopback
+#        * established,related（本机发起的连接的回程，含 DHCP 续租/RS 的应答）
+#        * iifname "br-lan"（LAN 管理面 —— 桥成员进来的包在 input 钩子上
+#          iifname 是 br-lan，所以 sfp0 当 LAN 时也自动被包含）
+#        * DHCP 客户端（udp dport 68 / 546）
+#        * ICMPv4 的差错报文（PMTUD）、全部 ICMPv6（RS/RA/NS/NA/PMTUD 必需）
+#      ⇒ 从 WAN 侧 ping 本机 WAN 地址也不回（echo 不在此放行），但 SSH/HTTP
+#        一定是 refused/timeout。
+#      注意：**不要**把 input 改成 policy accept 来“图省事”，那会同时把
+#      dropbear/uhttpd 的绑定错误暴露到 WAN 侧。
+
+flush ruleset
+
+table ip nat {
+	# 反向 NAT（de-SNAT）钩子注册点，见文件头说明。不要删。
+	chain prerouting {
+		type nat hook prerouting priority -100 ; policy accept ;
+	}
+
+	chain postrouting {
+		type nat hook postrouting priority 100 ; policy accept ;
+		# v20: WAN 可能是 eth0（gbe / lan-ae*）或 sfp0（wan-ae / wan-ae25）。
+		# 两条规则都留：哪一种模式下另一个接口都不承载转发流量
+		#   * sfp0 在 br-lan 里时，出桥包的 oifname 是 br-lan，不会命中 sfp0；
+		#   * eth0 在 wan 模式下没有 IP、没有路由，也不会有包出去。
+		# 这样可以不改脚本、不依赖启动顺序，两种角色同时可用。
+		oifname "eth0" masquerade
+		oifname "sfp0" masquerade
+	}
+}
+
+table ip filter {
+	# ---- v20: 管理面准入（默认拒绝）----------------------------------------
+	chain input {
+		type filter hook input priority 0 ; policy drop ;
+		iifname "lo" accept
+		ct state established,related accept
+		ct state invalid drop
+		# LAN（含 SFP 当 LAN 的模式）是唯一管理面
+		iifname "br-lan" accept
+		# 本机是 WAN 侧的 DHCP 客户端：OFFER/ACK 以广播回来
+		udp dport 68 accept
+		# ICMPv4 只放行差错报文（PMTUD）；echo 不从 WAN 放行
+		icmp type { destination-unreachable, time-exceeded } accept
+	}
+
+	chain forward {
+		type filter hook forward priority 0 ; policy accept ;
+		ct state established,related accept
+		# 出方向：LAN -> WAN（eth0 = GBE WAN，sfp0 = AE WAN）
+		iifname "br-lan" oifname "eth0" accept
+		iifname "br-lan" oifname "sfp0" accept
+		# 入方向（显式镜像；上面的 established,related 已覆盖，保留便于计数核对）
+		iifname "eth0" oifname "br-lan" ct state established,related accept
+		iifname "sfp0" oifname "br-lan" ct state established,related accept
+	}
+}
+
+# ---------------- IPv6 (NAT66) ----------------
+table ip6 nat {
+	# de-SNAT 钩子注册点（与 table ip nat 的 prerouting 同理）。不要删。
+	chain prerouting {
+		type nat hook prerouting priority -100 ; policy accept ;
+	}
+
+	chain postrouting {
+		type nat hook postrouting priority 100 ; policy accept ;
+		# LAN 是 ULA fd00::/8，出 WAN 时 SNAT 成 WAN 的全局地址。
+		oifname "eth0" ip6 saddr fd00::/8 masquerade
+		oifname "sfp0" ip6 saddr fd00::/8 masquerade
+	}
+}
+
+table ip6 filter {
+	# ---- v20: 管理面准入（默认拒绝）----------------------------------------
+	chain input {
+		type filter hook input priority 0 ; policy drop ;
+		iifname "lo" accept
+		ct state established,related accept
+		ct state invalid drop
+		iifname "br-lan" accept
+		# DHCPv6 客户端（本机是 WAN 侧 client）
+		udp dport 546 accept
+		# ICMPv6 全放行：RA/RS/NS/NA（SLAAC、邻居发现）与 PMTUD 都靠它，
+		# 收紧到具体 type 只会给自己制造“v6 时好时坏”的坑。
+		meta l4proto ipv6-icmp accept
+	}
+
+	chain forward {
+		type filter hook forward priority 0 ; policy accept ;
+		# policy accept 已放行全部；显式写转发对只为计数核对
+		ct state established,related accept
+		iifname "br-lan" oifname "sfp0" accept
+		iifname "sfp0" oifname "br-lan" accept
+		iifname "br-lan" oifname "eth0" accept
+		iifname "eth0" oifname "br-lan" accept
+	}
+}

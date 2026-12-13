@@ -1,0 +1,109 @@
+#!/bin/sh /etc/rc.common
+# 一致性护栏：必须在 S11bgw-modules(加载 rdpa_mw) 之前把 PSP 摆好。
+# 只改文件 + 记日志，不在这里 reboot（避免重启环）；正常切换由 `bgw-wan-mode <mode>` 完成。
+# 比较用 **RdpaWanType + WanOEMac + WanRate 三键**（只比 WanOEMac 会把 pon 误判成 gbe —— pon 与 gbe 的
+# WanOEMac 都是 EMAC0，切回时会“无需还原”而把机器锁死在 GPON；只比 T+M 则 lan-ae / lan-ae25 / lan-ae10 分不开）。
+START=10
+# 注意：本脚本 START=10 早于 S12log，logd 还没起来，logger 的消息会丢（也无法从串口看到）。
+# 所以所有审计信息同时落到 /data/system/bgw-wanmode.log（持久、可回看）。
+LOG=/data/system/bgw-wanmode.log
+note() { echo "$(date '+%F %T') $*" >> $LOG 2>/dev/null; logger -t bgw-wanmode "$*" 2>/dev/null; }
+
+# v17: the AE/PON tooling now lives in the ROOTFS (/usr/lib/bgw/ae-tools), so a
+# wiped /data (or a board that never had p14 tooling) still has psptool + the
+# PSP templates.  /data/ae-tools stays as the second choice so existing
+# experiments/older installs keep working (backward compatible).
+TOOLS=""
+for d in /usr/lib/bgw/ae-tools /data/ae-tools; do
+	[ -x "$d/psptool" ] && { TOOLS="$d"; break; }
+done
+[ -n "$TOOLS" ] || TOOLS=/usr/lib/bgw/ae-tools
+
+boot() {
+	[ -x /tmp/psptool ] || { cp "$TOOLS/psptool" /tmp/psptool 2>/dev/null; chmod +x /tmp/psptool 2>/dev/null; }
+	# mode file absent (/data wiped) => gbe.  This is the silicon default and the
+	# PSP must stay GBE/EMAC0/0101, so a missing file must never abort the boot.
+	MODE=$(cat /data/bgw-wan-mode 2>/dev/null); [ -z "$MODE" ] && MODE=gbe
+	case "$MODE" in
+		lan-ae|wan-ae)     wantT=GBE; wantM=EPONMAC; wantR=0101; SRC="$TOOLS/scratchpad.ae" ;;
+		lan-ae25|wan-ae25) wantT=GBE; wantM=EPONMAC; wantR=2525; SRC="$TOOLS/scratchpad.ae25" ;;
+		lan-ae10|wan-ae10) wantT=GBE; wantM=EPONMAC; wantR=1010; SRC="$TOOLS/scratchpad.ae10" ;;
+		pon)               wantT=GPON; wantM=EMAC0;  wantR=0101; SRC="$TOOLS/scratchpad.pon" ;;   # GPON WanRate 语义未验证，seed 实为 0101
+		gbe|*)             wantT=GBE; wantM=EMAC0;   wantR=0101; SRC="$TOOLS/scratchpad.gbe" ;;
+	esac
+	# v17: /data/scratchpad is the PSP blob rdpa_mw reads at insmod.  If it is
+	# missing (/data wiped) seed it from the rootfs template of THIS mode; for
+	# gbe that template is byte-identical to the factory PSP (md5 294d4844).
+	# If /data is not writable, leave the PSP untouched: the silicon default is
+	# already GBE/EMAC0/0101, so gbe still comes up (degraded, no crash).
+	if [ ! -f /data/scratchpad ] && [ -f "$SRC" ]; then
+		if cp "$SRC" /data/scratchpad 2>/dev/null; then
+			sync; note "seeded /data/scratchpad from $SRC (was missing)"
+		else
+			note "cannot seed /data/scratchpad (read-only /data); PSP left at default"
+		fi
+	fi
+	curT=$(/tmp/psptool get /data/scratchpad RdpaWanType 2>/dev/null)
+	curM=$(/tmp/psptool get /data/scratchpad WanOEMac 2>/dev/null)
+	curR=$(/tmp/psptool get /data/scratchpad WanRate 2>/dev/null)
+	if [ "$curT" != "$wantT" ] || [ "$curM" != "$wantM" ] || [ "$curR" != "$wantR" ]; then
+		if [ ! -f "$SRC" ]; then
+			note "mode=$MODE: missing $SRC (PSP unchanged)"
+		elif cp "$SRC" /data/scratchpad 2>/dev/null && sync; then
+			note "mode=$MODE: PSP fixed ($curT/$curM/$curR -> $wantT/$wantM/$wantR), effective THIS boot"
+		else
+			note "mode=$MODE: cannot write /data/scratchpad (read-only /data?); PSP unchanged"
+		fi
+	fi
+	# 非 AE 模式：清掉 AE 留下的 uci 残留（幂等）
+	# v19: 这一段同时是“从 wan-ae(25) 切回 gbe/pon”的唯一还原点。除 SFP 口出桥、
+	# wan.device 回 eth0 外，还要把 hw-fwd-5gwan 实验可能拿走的 eth4 收回 br-lan，
+	# 并把 wan.proto 从测试值（none/static）还原成出厂 dhcp —— 否则切回 gbe 后
+	# eth0 上的 WAN 不会去拿地址。
+	# v20 (2026-12-03): SFP 口的系统内名字从 eth5 改成 sfp0；旧板残留的 eth5
+	# 必须一并清掉（改名后 eth5 不再存在，留在 ports 里会让 netifd 建桥失败）。
+	# 同时把 wan6.device 跟着 wan.device 走（否则 IPv6 永远对着一个不存在的口）。
+	case "$MODE" in
+		lan-ae|wan-ae|lan-ae25|wan-ae25|lan-ae10|wan-ae10) ;;
+		*)
+		BRS=$(uci -q show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.name='br-lan'$/\1/p" | head -1)
+		[ -n "$BRS" ] || BRS='@device[0]'
+		CHG=0
+		for p in sfp0 eth5; do
+			if uci -q get "network.$BRS.ports" 2>/dev/null | tr ' ' '\n' | grep -qx "$p"; then
+				uci -q del_list "network.$BRS.ports=$p" && CHG=1 && note "uci: removed $p from br-lan ports"
+			fi
+		done
+		# eth4（5G 口）必须回到 br-lan：它是 LAN 口，不是 WAN
+		if ! uci -q get "network.$BRS.ports" 2>/dev/null | tr ' ' '\n' | grep -qx eth4; then
+			uci -q add_list "network.$BRS.ports=eth4" && CHG=1 && note "uci: eth4 back into br-lan ports"
+		fi
+		case "$(uci -q get network.wan.device 2>/dev/null)" in
+		eth5|sfp0)
+			uci -q set network.wan.device='eth0' && CHG=1 && note "uci: wan.device back to eth0"
+			# 只在“上一次 WAN 是 AE 口”这条路径上还原 proto；不影响用户
+			# 在 eth0 上自设的 static/pppoe（那时 device 本来就是 eth0）。
+			uci -q set network.wan.proto='dhcp' && note "uci: wan.proto restored to dhcp (factory)"
+			# AE wan 模式留下的 static 三层参数一并清掉
+			for k in ipaddr netmask gateway; do
+				[ -n "$(uci -q get network.wan.$k 2>/dev/null)" ] && { uci -q delete network.wan.$k; CHG=1; }
+			done
+			;;
+		"")
+			# /data 被清空 + 配置被改坏时的出厂态兜底：WAN = eth0 / DHCP。
+			# 注意这是 **WAN 的协议默认值**，不是管理 IP 兜底 —— 本镜像不提供
+			# 任何固定管理地址（v20 起）。
+			uci -q set network.wan.device='eth0' && CHG=1 && note "uci: wan.device absent -> eth0 (factory)"
+			;;
+		esac
+		[ "$(uci -q get network.wan.proto 2>/dev/null)" = "" ] && {
+			uci -q set network.wan.proto='dhcp' && CHG=1 && note "uci: wan.proto absent -> dhcp (factory)"; }
+		WDEV=$(uci -q get network.wan.device 2>/dev/null)
+		[ -n "$WDEV" ] || WDEV=eth0
+		[ "$(uci -q get network.wan6.device 2>/dev/null)" = "$WDEV" ] || {
+			uci -q set network.wan6.device="$WDEV" && CHG=1 && note "uci: wan6.device -> $WDEV"; }
+		[ "$CHG" = 1 ] && uci -q commit network
+		;;
+	esac
+	return 0
+}

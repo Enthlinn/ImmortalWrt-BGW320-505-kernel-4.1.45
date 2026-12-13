@@ -1,0 +1,112 @@
+#!/bin/sh /etc/rc.common
+# BGW320-505 IPv6 路由模式：WAN 默认路由兜底 + LAN ULA 地址兜底。
+#
+# START=22：在 S20network（接口建立）与 S21bgw-nat（nft 规则）之后，
+#           早于 S25bgw-firewall / S35odhcpd。
+#
+# 设计原则：本脚本只做「幂等兜底」，正常路径是
+#   1) S11sysctl 加载 /etc/sysctl.d/99-bgw-ipv6.conf 把 WAN 口 accept_ra 设 2；
+#   2) S20network 拉起 WAN 口时内核自动发 RS，收到 RA 后自己装 ::/0 默认路由；
+#   3) netifd 按 uci network.lan.ip6addr 给 br-lan 加 fd00:1::1/64；
+#   4) S35odhcpd / dnsmasq 在 br-lan 上发 RA / 开 DHCPv6。
+# 只有上面某环失效时这里才补：
+#   * 等 10s 仍无默认路由 -> 用 STATIC_GW 静态兜底（**仅 sfp0/WAN-AE 上游**，
+#     见下方常量注释；eth0 走家庭路由器的 RA，不猜网关）；
+#   * br-lan 缺 fd00:1::1/64 -> ip -6 addr add 补上（uci 才是持久源）。
+# 失败只记日志，绝不阻塞开机（SSH 优先）。幂等：重复执行无副作用。
+#
+# v20 (2026-12-03)：WAN 设备名不再硬编码 eth5。
+#   gbe / lan-ae* 模式 WAN = eth0；wan-ae* 模式 WAN = sfp0（S19 把驱动建的
+#   eth5 改名而来）。设备名从 uci network.wan.device 读，缺省 eth0。
+START=22
+
+# WAN v6 上游（真上游路由器，qwrt 的 v6 默认路由也指向它）。
+# 来源：板上 `ip -6 route show default`（临时手动加的那条）与
+#       `ip -6 neigh show dev sfp0` 里的 router 项，两端一致：
+#       fe80::200:ff:fe00:cc link/ether 02:00:00:00:00:cc
+# 这是 **10G AE 测试对端** 的链路本地地址，只在 SFP 当 WAN 时才有意义；
+# eth0（家庭路由器）方向绝不套用它 —— 那会往 WAN 装一条错误的默认路由。
+STATIC_GW="fe80::eee7:c2ff:fe90:81cc"
+WAN_DEV=""
+LAN_DEV="br-lan"
+ULA_ADDR="fd00:1::1/64"
+LOG=/data/system/bgw-ipv6.log
+
+blog() {
+	echo "$1"
+	echo "$1" >> /dev/console 2>/dev/null
+	mkdir -p /data/system 2>/dev/null
+	echo "$1" >> "$LOG" 2>/dev/null
+	return 0
+}
+
+# WAN 设备的系统内名字（uci 是唯一真源；读不到按出厂默认 eth0）
+wan_dev() {
+	[ -n "$WAN_DEV" ] && return 0
+	WAN_DEV=$(uci -q get network.wan.device 2>/dev/null)
+	[ -n "$WAN_DEV" ] || WAN_DEV=eth0
+	return 0
+}
+
+have_default6() {
+	ip -6 route show default 2>/dev/null | grep -q '^default'
+}
+
+ensure_default6() {
+	have_default6 && { blog "BGW-IPV6: OK 默认路由已存在：$(ip -6 route show default | head -1)"; return 0; }
+	# 内核 RA 可能晚到：等最多 10s（每 1s 一次）
+	i=0
+	while [ $i -lt 10 ]; do
+		i=$((i + 1))
+		sleep 1
+		have_default6 && { blog "BGW-IPV6: OK 默认路由由 RA 自动获得（等待 ${i}s）"; return 0; }
+	done
+	# 静态兜底只对 SFP(AE) 上游成立；eth0 侧的上游网关未知，不猜。
+	if [ "$WAN_DEV" != "sfp0" ]; then
+		blog "BGW-IPV6: WARN 动态 RA 未给默认路由，$WAN_DEV 侧无静态兜底（等上游 RA/DHCPv6）"
+		return 0
+	fi
+	if ip -6 route add default via "$STATIC_GW" dev "$WAN_DEV" metric 1024 2>/tmp/bgw-ipv6.err; then
+		blog "BGW-IPV6: WARN 动态 RA 未给默认路由，已静态兜底 via $STATIC_GW dev $WAN_DEV"
+	else
+		blog "BGW-IPV6: FAIL 静态兜底失败：$(tr '\n' ' ' < /tmp/bgw-ipv6.err 2>/dev/null)"
+	fi
+	rm -f /tmp/bgw-ipv6.err
+	return 0
+}
+
+ensure_ula() {
+	if ip -6 addr show dev "$LAN_DEV" 2>/dev/null | grep -q "inet6 $ULA_ADDR"; then
+		blog "BGW-IPV6: OK $LAN_DEV 已有 $ULA_ADDR"
+		return 0
+	fi
+	if ip -6 addr add "$ULA_ADDR" dev "$LAN_DEV" 2>/dev/null; then
+		blog "BGW-IPV6: WARN $LAN_DEV 缺 $ULA_ADDR，已补加（uci network.lan.ip6addr 才是持久源）"
+	else
+		blog "BGW-IPV6: FAIL 无法给 $LAN_DEV 加 $ULA_ADDR"
+	fi
+	return 0
+}
+
+start() {
+	mkdir -p /data/system 2>/dev/null
+	blog "BGW-IPV6: begin"
+	wan_dev
+	# 设备没建出来（例如 wan-ae 模式下 AE 端口失败）时不必设 accept_ra
+	if [ ! -d "/proc/sys/net/ipv6/conf/$WAN_DEV" ]; then
+		blog "BGW-IPV6: WARN $WAN_DEV 不存在，跳过 accept_ra / 默认路由兜底"
+		ensure_ula
+		blog "BGW-IPV6: done"
+		return 0
+	fi
+	# sysctl 兜底（正常由 S11sysctl 生效，这里再压一次防被别处改回）
+	echo 2 > /proc/sys/net/ipv6/conf/$WAN_DEV/accept_ra 2>/dev/null
+	echo 1 > /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null
+	blog "BGW-IPV6: $WAN_DEV.accept_ra=$(cat /proc/sys/net/ipv6/conf/$WAN_DEV/accept_ra 2>/dev/null) all.forwarding=$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null)"
+	ensure_default6
+	ensure_ula
+	blog "BGW-IPV6: done"
+	return 0
+}
+
+stop() { return 0; }

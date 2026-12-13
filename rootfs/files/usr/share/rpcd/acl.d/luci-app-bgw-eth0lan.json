@@ -1,0 +1,23 @@
+{
+	"luci-app-bgw-eth0lan": {
+		"description": "Grant access to the BGW320-505 'eth0 as LAN port' toggle (/usr/sbin/bgw-eth0-lan)",
+		"read": {
+			"ubus": {
+				"file": [ "exec" ]
+			},
+			"file": {
+				"/usr/sbin/bgw-eth0-lan": [ "exec" ],
+				"/usr/sbin/bgw-eth0-lan *": [ "exec" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"file": [ "exec" ]
+			},
+			"file": {
+				"/usr/sbin/bgw-eth0-lan": [ "exec" ],
+				"/usr/sbin/bgw-eth0-lan *": [ "exec" ]
+			}
+		}
+	}
+}

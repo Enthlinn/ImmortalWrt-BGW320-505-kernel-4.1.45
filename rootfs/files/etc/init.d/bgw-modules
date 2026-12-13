@@ -1,0 +1,74 @@
+#!/bin/sh /etc/rc.common
+# BGW320-505: vendor 4.1.51 module chain (22 modules, proven order from the
+# netboot /init that reached SSH/LuCI on real hardware).
+# HARD CONSTRAINTS:
+#  (1) /data with a WRITABLE scratchpad must exist BEFORE this runs. rdpa_mw
+#      fails to init otherwise -> bcmbrfp/rdpa_cmd "Unknown symbol rdpa_mw_*"
+#      -> bcm_enet_init fails -> bcm_enet cleanup NULL-deref Oops -> BTRM
+#      reset (task-50 root cause, s2-boot-serial.log). Gate: if /data is not
+#      writable, SKIP the chain and return 0 -- a dead network is recoverable,
+#      a reset loop is not. /lib/bgw-data-ensure.sh makes this idempotent and
+#      self-sufficient (it can even seed /data itself if S09 never ran).
+#  (2) bcm_enet must load AFTER chipinfo/bcmbrfp/bcm_spdsvc/tdts/dpicore/
+#      dpiqos, else rdpa_if_to_rdd_vport fails -> BUG() -> kernel panic.
+# Runs at S11, before S20network so netifd sees eth0..eth4.
+# v3 (task-54 item 1): blog() now creates /data/system and appends
+# unconditionally -- v2 only wrote the log when the file already existed
+# ([ -f $LOG ]), so on a fresh p14 the 22 insmod rc lines never landed.
+START=11
+
+MODDIR=/lib/modules/$(uname -r)/extra
+CHAIN="bcm_bpm bdmf opticaldet bcm_pondrv rdpa_gpl rdpa_gpl_ext rdpa rdpa_usr rdpa_mw bcmbrfp bcm_spdsvc chipinfo rdpa_cmd pktflow tdts dpicore dpiqos bcm_enet pktrunner bcmmcast wlcsm bcm_pcie_hcd bcmvlan otp"
+LOG=/data/system/immortalwrt-modules.log
+
+blog() {
+	echo "$1"
+	echo "$1" >> /dev/console 2>/dev/null
+	mkdir -p /data/system 2>/dev/null
+	echo "$1" >> "$LOG" 2>/dev/null
+	return 0
+}
+
+start() {
+	. /lib/bgw-data-ensure.sh
+	if ! bgw_data_ensure; then
+		blog "BGW-MODULES: SKIP module chain (no writable /data)"
+		return 0
+	fi
+	if ! mkdir /data/.bgww 2>/dev/null; then
+		blog "BGW-MODULES: SKIP module chain (no writable /data)"
+		return 0
+	fi
+	rmdir /data/.bgww 2>/dev/null
+	blog "BGW-MODULES: /data ready ($(bgw_data_state | head -1)); loading 22-module chain"
+	for m in $CHAIN; do
+		if [ ! -f "$MODDIR/$m.ko" ]; then
+			blog "BGW-MODULES: insmod $m ... MISSING"
+			continue
+		fi
+		# tx-fix (2026-11-29): only rdpa gets the TX sysb delay; other modules unchanged
+		# v20 (2026-12-03): bgw_txh_skip 是 **egress netdev 名字**，模块 init 时
+		# 解析成表、TX 路径上拿 skb->dev->name 逐帧 strncmp，所以：
+		#   * 这里必须写改名后的 sfp0（S19 把驱动建的 eth5 rename 成 sfp0）；
+		#   * rdpa.ko **不用重编**（生产 b3302296e50b0b5205e53754a8b05c94 原样可用，
+		#     跳过计数打印成 skip_sfp0=N，名字来自参数本身，不是硬编码标签）。
+		EXTRA=""
+		[ "$m" = "rdpa" ] && EXTRA="bgw_tx_hdelay_us=2000 bgw_txh_skip=sfp0"
+		[ "$m" = "bcm_enet" ] && EXTRA="bgw_ext3_xfi10g=1"
+		[ "$m" = "pktflow" ] && EXTRA="fc_blog_accel=1 fc_blog_notify=0"
+		if insmod "$MODDIR/$m.ko" $EXTRA 2>&1; then
+			blog "BGW-MODULES: insmod $m ... OK"
+		else
+			blog "BGW-MODULES: insmod $m ... FAILED rc=$?"
+		fi
+	done
+	blog "BGW-MODULES: net: $(ls /sys/class/net 2>/dev/null | tr '\n' ' ')"
+	return 0
+}
+
+stop() {
+	for m in $CHAIN; do
+		rmmod "$m" >/dev/null 2>&1
+	done
+	return 0
+}

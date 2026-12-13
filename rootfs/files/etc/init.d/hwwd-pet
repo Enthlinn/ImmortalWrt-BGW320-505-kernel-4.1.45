@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+# HWWD watchdog feeder (procd-managed). Board hard-resets ~271 s after the
+# last feed (measured task-36..40 / task-19..23). S13 runs before S20network.
+# Also hands over from the preinit early feeder (lib/preinit/03_bgw_hwwd_pet):
+# kill it, then start the procd instance. If pkill/killall are unavailable the
+# early feeder simply persists alongside this one (both only ever feed).
+START=13
+USE_PROCD=1
+start_service() {
+	pkill hwwd-pet 2>/dev/null
+	killall hwwd-pet 2>/dev/null
+	procd_open_instance
+	procd_set_param command /usr/bin/hwwd-pet
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}
+stop_service() {
+	pkill hwwd-pet 2>/dev/null
+	killall hwwd-pet 2>/dev/null
+	return 0
+}

@@ -1,0 +1,131 @@
+#!/bin/sh /etc/rc.common
+# BGW320-505 (BCM96858) —— nf_tables / nft 模块链，开机按依赖序加载。
+#
+# 背景：内核 #164 (4.1.45) 编进了 CONFIG_NF_TABLES=m 等 35 个模块，但 rootfs
+# 里没有 depmod 数据库、`/etc/init.d/bgw-firewall` 又硬编码 4.1.51 路径（全部
+# vermagic 失败）。本脚本是这些模块的唯一开机加载点。
+#
+# 铁律 / 约束：
+#  (1) 依赖序不能错（实测）：nf_nat_ipv4.ko 之前必须 nf_conntrack_ipv4.ko，
+#      否则 insmod 静默返回 255；nf_nat_ipv6 之前要 nf_conntrack_ipv6；
+#      nft_chain_nat_ipv4/ipv6 依赖 nf_nat_ipv4/ipv6；带 prefix 的 nft_log 需要
+#      nf_log_common + nf_log_ipv4。
+#  (2) 幂等：已加载（/proc/modules 有该名字）就跳过。
+#  (3) 单项失败只记日志并继续 —— 一个模块失败绝不能拖死开机（SSH 优先）。
+#  (4) 绝不 rmmod。
+#
+# START=12：紧跟 S11bgw-modules（基础 22 模块）、在 S20network 之前，
+# 与既有 S12log / S12rpcd 同档（按名字排序 S12bgw-nftables 在最前）。
+START=12
+
+KREL=$(uname -r)
+EXTRA="/lib/modules/$KREL/extra/nftables"
+LOG=/data/system/bgw-nft.log
+
+# 已加载判断：/proc/modules 第一列是模块名（-  已归一为 _）
+loaded() { grep -q "^$1 " /proc/modules 2>/dev/null; }
+
+blog() {
+	echo "$1"
+	echo "$1" >> /dev/console 2>/dev/null
+	mkdir -p /data/system 2>/dev/null
+	echo "$1" >> "$LOG" 2>/dev/null
+	return 0
+}
+
+# insmod_one <模块名(不含.ko)> <目录...>
+# 依次在给定目录里找 <name>.ko；找到就 insmod。
+insmod_one() {
+	local m=$1; shift
+	local d f
+	loaded "$m" && return 0
+	for d in "$@"; do
+		f="$d/$m.ko"
+		[ -f "$f" ] || continue
+		if insmod "$f" 2>/dev/null; then
+			blog "BGW-NFTABLES: OK   $m ($d)"
+		else
+			blog "BGW-NFTABLES: FAIL $m ($d) rc=$?"
+		fi
+		return 0
+	done
+	blog "BGW-NFTABLES: MISS $m (未找到 .ko: $*)"
+	return 0
+}
+
+# 绝对路径 insmod（用于 EXTRA 里的模块；dedup 用 basename）
+insmod_extra() {
+	local m=$1
+	loaded "$m" && return 0
+	if [ ! -f "$EXTRA/$m.ko" ]; then
+		blog "BGW-NFTABLES: MISS $m ($EXTRA)"
+		return 0
+	fi
+	if insmod "$EXTRA/$m.ko" 2>/dev/null; then
+		blog "BGW-NFTABLES: OK   $m (extra)"
+	else
+		blog "BGW-NFTABLES: FAIL $m (extra) rc=$?"
+	fi
+	return 0
+}
+
+start() {
+	local KD="/lib/modules/$KREL/kernel/net"
+	local NF="$KD/netfilter"
+	local NF4="$KD/ipv4/netfilter"
+	local NF6="$KD/ipv6/netfilter"
+
+	blog "BGW-NFTABLES: begin (kernel $KREL, EXTRA=$EXTRA)"
+	mkdir -p /data/system 2>/dev/null
+
+	if [ ! -d "$EXTRA" ]; then
+		blog "BGW-NFTABLES: ABORT EXTRA 目录不存在：$EXTRA"
+		return 0
+	fi
+
+	# ---- 阶段 0：内核树里已有的前置模块（conntrack / nat / log）----
+	# 这些 .ko 本来就在板上（4.1.45 kernel tree），只是从没人按序加载过。
+	local p
+	for p in nf_defrag_ipv4 nf_conntrack nf_conntrack_ipv4 nf_nat nf_nat_ipv4 \
+		 nf_nat_masquerade_ipv4 nf_defrag_ipv6 nf_conntrack_ipv6 nf_nat_ipv6 \
+		 nf_log_common nf_log_ipv4 nfnetlink nf_reject_ipv6 nf_nat_redirect; do
+		insmod_one "$p" "$NF" "$NF4" "$NF6" "$EXTRA" \
+			"/lib/modules/$KREL/extra" "/lib/modules/$KREL/kernel/net/netfilter"
+	done
+
+	# ---- 阶段 1：nf_tables 核心 + 各协议族 ----
+	for p in nf_tables nf_tables_ipv4 nf_tables_ipv6 nf_tables_inet \
+		 nf_tables_bridge nf_tables_arp; do
+		insmod_extra "$p"
+	done
+
+	# ---- 阶段 2：expr / match 扩展 ----
+	for p in nft_counter nft_ct nft_exthdr nft_hash nft_limit nft_log \
+		 nft_meta nft_meta_bridge nft_queue nft_rbtree nft_compat; do
+		insmod_extra "$p"
+	done
+
+	# ---- 阶段 3：reject 家族 ----
+	for p in nf_reject_ipv4 nft_reject nft_reject_ipv4 nft_reject_ipv6 \
+		 nft_reject_inet nft_reject_bridge; do
+		insmod_extra "$p"
+	done
+
+	# ---- 阶段 4：nat / masq / redir ----
+	insmod_extra nf_nat_masquerade_ipv6
+	for p in nft_nat nft_masq nft_masq_ipv4 nft_masq_ipv6 \
+		 nft_redir nft_redir_ipv4 nft_redir_ipv6; do
+		insmod_extra "$p"
+	done
+
+	# ---- 阶段 5：chain 类型（依赖 nf_nat_ipv4/ipv6）----
+	for p in nft_chain_nat_ipv4 nft_chain_nat_ipv6 \
+		 nft_chain_route_ipv4 nft_chain_route_ipv6; do
+		insmod_extra "$p"
+	done
+
+	blog "BGW-NFTABLES: done (loaded=$(grep -c '^nft_\|^nf_tables' /proc/modules 2>/dev/null))"
+	return 0
+}
+
+stop() { return 0; }

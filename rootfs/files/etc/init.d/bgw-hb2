@@ -1,0 +1,24 @@
+#!/bin/sh /etc/rc.common
+# bgw-hb2 -- 60 s 心跳/取证日志守护（/usr/sbin/bgw-hb2 → /data/hb.log）。
+#
+# 每 60 s 记一行：uptime / panic 计数 / bridge-nf 三元组 / atf / mem / load /
+# sfp0+eth0 状态 / hwpet / 最后 3 行 dmesg。板侧原来是 S15bgw-wifi 末尾用
+# setsid 拉起的 /data/hb2.sh；这里改成 procd 管理的独立服务，掉电重启后
+# 不会因为 wifi 脚本提前 exit 而丢日志。
+#
+# START=18：在 S09bgw-data（/data 就绪）与 S11bgw-modules（eth0/wl 出现）之后、
+# S19bgw-ae 之前——第一行样本就能带上真实的 eth0/sfp0 状态。
+# STOP=10：与其它 STOP=10 的服务同序，关机时先停它再停网络。
+START=18
+STOP=10
+
+USE_PROCD=1
+
+start_service() {
+	procd_open_instance bgw-hb2
+	procd_set_param command /usr/sbin/bgw-hb2
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}

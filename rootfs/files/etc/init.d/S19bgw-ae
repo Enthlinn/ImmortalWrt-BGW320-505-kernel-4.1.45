@@ -1,0 +1,177 @@
+#!/bin/sh /etc/rc.common
+# S19：AE（SFP 笼当 1G/2.5G/10G 以太）或 PON（接光纤）的运行时初始化。
+# 位置必须在 bgw-modules(S11, 载 rdpa_mw) 之后、network(S20) 之前。
+# 注意：AE/PON 端口一旦建立，内核里没有销毁手段，收尾只能“还原 PSP + 重启”，**禁止 rmmod**。
+START=19
+LOG=/data/system/bgw-ae.log
+note() { echo "$(date '+%F %T') $*" >> $LOG 2>/dev/null; logger -t bgw-ae "$*" 2>/dev/null; }
+EXTRA=/lib/modules/4.1.45/extra
+# v17: prefer the rootfs copy so AE works with /data wiped; /data/ae-tools is
+# the backward-compatible second choice (older installs, experiments).
+TOOLS=""
+for d in /usr/lib/bgw/ae-tools /data/ae-tools; do
+	[ -x "$d/i2cscan" ] && { TOOLS="$d"; break; }
+done
+[ -n "$TOOLS" ] || TOOLS=/usr/lib/bgw/ae-tools
+# v19: br-lan 的 uci 段名不保证是 @device[0]，按 name 查（回退 @device[0]）。
+# 这样 lan/wan 互切时的 ports 卫生不依赖 section 的排列顺序。
+brsec() {
+	_s=$(uci -q show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.name='br-lan'$/\1/p" | head -1)
+	[ -n "$_s" ] || _s='@device[0]'
+	printf '%s' "$_s"
+}
+ports_has() { uci -q get "network.$1.ports" 2>/dev/null | tr ' ' '\n' | grep -qx "$2"; }
+# 只在真的改变时置 CHG=1，避免每次启动都 commit（/etc 在 overlay upper，
+# 无意义写入会让 p14 上的 network 每次启动都 copy-up + 改 mtime）。
+ports_add() {
+	ports_has "$1" "$2" && return 0
+	uci -q add_list "network.$1.ports=$2" && CHG=1
+}
+ports_del() {
+	ports_has "$1" "$2" || return 0
+	uci -q del_list "network.$1.ports=$2" && CHG=1
+}
+boot() {
+  MODE=$(cat /data/bgw-wan-mode 2>/dev/null)
+  case "$MODE" in lan-ae|wan-ae|lan-ae25|wan-ae25|lan-ae10|wan-ae10|pon) ;; *) return 0 ;; esac
+
+  # ---- 前置条件：SFP 模块必须在位（真实读 EEPROM，不信 sysfs 的 client 节点） ----------
+  # 教训 1（HANDOVER §205）：模块被拔掉后仍进 AE 模式会出问题。
+  # 教训 2（§206）：`/sys/bus/i2c/devices/{0,1}-0050` 在 BCM6858 上是**无条件注册**的
+  #   （板参有 optics type 就 add client），模块不在位也存在 —— 用它做判据会 fail-open。
+  # 所以这里用 i2cscan 真读 0x50 的第 0 字节（SFP 应为 0x03）；读不到就整体放弃 AE。
+  mod_present() {
+    $TOOLS/i2cscan 1 0x50 0x50 2>/dev/null | grep -q "0x50: 03" && return 0
+    $TOOLS/i2cscan 0 0x50 0x50 2>/dev/null | grep -q "0x50: 03" && return 0
+    return 1
+  }
+  if ! mod_present; then
+    note "SFP module ABSENT (EEPROM 0x50 NAK/not SFP) -> skip $MODE, keep LAN intact"
+    return 0
+  fi
+
+  if [ "$MODE" = "pon" ]; then
+    # 实验性：GPON 栈。缺任一模块就整体放弃（保持 GBE/无 WAN，不冒险）。
+    for m in pmd bcm_pondrv gponstack bcmgpon; do
+      [ -f $EXTRA/$m.ko ] || { note "missing $m.ko -> skip"; return 0; }
+    done
+    insmod $EXTRA/pmd.ko 2>/dev/null
+    $TOOLS/rdpa_mw >/dev/null 2>&1          # 0xBDD09 -> rdpa_init_system_fiber -> wan_serdes_config(GPON)
+    insmod $EXTRA/gponstack.ko 2>/dev/null
+    insmod $EXTRA/bcmgpon.ko 2>/dev/null
+    note "mode=pon init done (gponstack/bcmgpon)"
+    return 0
+  fi
+
+  # --- AE 分支 ---
+  if grep -q "^bcmepon " /proc/modules 2>/dev/null; then return 0; fi
+  insmod $EXTRA/pmd.ko 2>/dev/null
+  $TOOLS/rdpa_mw >/dev/null 2>&1
+  LP=""; [ -f $TOOLS/lif_lp ] && LP="bgw_ae_lif_lp=1"   # 自检：LIF TX->RX 环回（仅调试用，必须有对端才能算真链路）
+  # v19: 额外 insmod 参数（一行，原样展开）。
+  #   /data/ae-tools/ko_args 存在 => 完全按它（调试旋钮，最高优先级）
+  #   否则 *25 模式默认 bgw_ae_force=1：本 SFP-2.5G-T 模块的 host 侧没有
+  #   trx-present 指示，不加这个参数 carrier 起不来（ae25-fix 实测）。
+  #   它只 bypass carrier 的 trx-present 门，不参与数据面 —— dn2g=0 是驱动
+  #   自己写的（bcmepon-174 根治），不是这个参数。
+  #   1G 的 lan-ae/wan-ae 保持 v17 行为（默认空）；需要时同样可写 ko_args。
+  case "$MODE" in
+    lan-ae25|wan-ae25) DEFKA="bgw_ae_force=1" ;;
+    # 10G AE 必须留空：bgw_ae_force=1 会绕过 trx-present 把 carrier 假拉高，
+    # 而 10G 的真判据是 XPCSRX.RX_STATUS[5]（cwlock）+ 真流量。上板前还要
+    # 确保 /data/ae-tools/ko_args 不存在（残留参数会覆盖这里的默认值）。
+    lan-ae10|wan-ae10) DEFKA="" ;;
+    *)                 DEFKA="" ;;
+  esac
+  KA="$DEFKA"; [ -f $TOOLS/ko_args ] && KA=$(cat $TOOLS/ko_args 2>/dev/null)
+  [ -n "$LP$KA" ] && note "insmod args: epon_usr_init=1 $LP $KA"
+  insmod $TOOLS/bcmepon.ko epon_usr_init=1 $LP $KA 2>/dev/null
+  if dmesg | grep -q "Failed to create wan port"; then
+    note "EponCreateWanPort failed -> skip netdev (avoid port.c BUG)"; return 0
+  fi
+  [ -f /proc/aemode/switch ] || { note "no /proc/aemode/switch -> skip"; return 0; }
+  $TOOLS/aeport 13 0 bcmsw >/dev/null 2>&1
+
+  # ---- v20 (2026-12-03): SFP 口的系统内名字 eth5 -> sfp0 --------------------
+  # 驱动（aeport/rdpa）建出来的 AE netdev 固定叫 eth5，内核没有改名 API 之外
+  # 的手段，所以建好后立刻在用户态改名：dev_change_name() 要求设备 **down**；
+  # 改完再 up，地址由 netifd 在 S20 按 uci 重新装（本脚本不配置任何地址）。
+  # 改名失败时不冒险把 SFP 当三层口用：直接 return，让 WAN 留在 eth0/dhcp
+  # 的默认态（可管理），日志里留 RENAME FAILED 供串口排查。
+  SFP=sfp0
+  if [ -e /sys/class/net/eth5 ] && [ ! -e /sys/class/net/$SFP ]; then
+    ip link set eth5 down 2>/dev/null
+    if ip link set dev eth5 name $SFP 2>/dev/null; then
+      note "renamed eth5 -> $SFP"
+    else
+      note "RENAME eth5->$SFP FAILED (kernel refused); SFP left as eth5, skip uci step"
+      ip link set eth5 up 2>/dev/null
+      return 0
+    fi
+  fi
+  [ -e /sys/class/net/$SFP ] || { note "no $SFP netdev after aeport -> skip uci step"; return 0; }
+  ip link set $SFP up 2>/dev/null
+  # IPv6：/etc/sysctl.d/99-bgw-ipv6.conf 的 sfp0.accept_ra 在 S11 时设备还不存在
+  # （S19 才建出来），所以这里补一次 —— 必须在 S20 拉起接口发 RS 之前生效，
+  # 否则 RA 里的 ::/0 不会被装成默认路由（forwarding=1 时只有 2 才接受 RA）。
+  [ -w /proc/sys/net/ipv6/conf/$SFP/accept_ra ] && echo 2 > /proc/sys/net/ipv6/conf/$SFP/accept_ra 2>/dev/null
+
+  # ---- v19: uci 归属（lan / wan 双角色），每次启动都做幂等收敛 ----------
+  # 历史残留来源：a) 上一轮 lan↔wan 切换留下的 ports / wan.device（旧板是
+  #    eth5，v20 起是 sfp0 —— 两种都要清）；b) hw-fwd-5gwan 实验把 eth4 从
+  #    br-lan 拿出来当第二个 WAN（必须收回，否则 wan-ae25 下会出现两个 WAN 口，
+  #    且 eth4 上残留 192.0.2.100/24）。
+  # 只 commit 网络配置，不重启；netifd 在 S20 之后按这份配置建接口。
+  BRS=$(brsec)
+  CHG=0
+  case "$MODE" in
+    lan-ae|lan-ae25|lan-ae10)
+      # 5G 口 eth4 必须在 br-lan（收回 hw-fwd-5gwan 实验残留）。
+      # 先 eth4 后 SFP，让 ports 顺序保持 eth1 eth2 eth3 eth4 [sfp0]。
+      ports_del "$BRS" eth4
+      ports_add "$BRS" eth4
+      ports_del "$BRS" eth5          # 旧板历史残留
+      ports_del "$BRS" "$SFP"
+      ports_add "$BRS" "$SFP"
+      # SFP 当 LAN 时 wan 口必须回 eth0（从 wan-ae* 切过来时）
+      WDEV=$(uci -q get network.wan.device 2>/dev/null)
+      case "$WDEV" in
+        eth5|sfp0)
+          uci -q set network.wan.device='eth0' && CHG=1
+          # 只有“上一次是 wan 模式”这一条路径会把 proto 还原成出厂值 dhcp；
+          # 用户在 eth0 上自设的 static/pppoe 不会被这条覆盖。
+          uci -q set network.wan.proto='dhcp' && CHG=1
+          # wan 模式留下的三层参数（static 的 ipaddr/netmask/gateway）必须清掉，
+          # 否则 dhcp 客户端带着旧网关跑，读配置的人也会误判。
+          for k in ipaddr netmask gateway; do
+            [ -n "$(uci -q get network.wan.$k 2>/dev/null)" ] && { uci -q delete network.wan.$k; CHG=1; }
+          done
+          note "uci: wan.device $WDEV->eth0, proto->dhcp (back from wan mode)"
+          ;;
+      esac
+      [ "$(uci -q get network.wan6.device 2>/dev/null)" = "eth0" ] || {
+        uci -q set network.wan6.device='eth0' && CHG=1; }
+      [ "$CHG" = 1 ] && uci -q commit network
+      note "mode=$MODE: $SFP in br-lan ($BRS), eth4 in br-lan, wan.device=eth0 (changed=$CHG)"
+      ;;
+    wan-ae|wan-ae25|wan-ae10)
+      # WAN 口是 SFP：必须不在 br-lan，否则 netifd 会把它当桥口而不是三层口
+      ports_del "$BRS" eth5          # 旧板历史残留
+      ports_del "$BRS" "$SFP"
+      ports_del "$BRS" eth4
+      ports_add "$BRS" eth4
+      if [ "$(uci -q get network.wan.device 2>/dev/null)" != "$SFP" ]; then
+        uci -q set network.wan.device="$SFP" && CHG=1
+      fi
+      if [ "$(uci -q get network.wan6.device 2>/dev/null)" != "$SFP" ]; then
+        uci -q set network.wan6.device="$SFP" && CHG=1
+      fi
+      # proto 不在这里改：出厂值 dhcp；对端不跑 DHCP 时由用户显式
+      #   uci set network.wan.proto='none'   （L2 测试）或 'static'
+      # 再做一次 commit。S19 早于 S20，所以 commit 后 netifd 会按它建 wan。
+      [ "$CHG" = 1 ] && uci -q commit network
+      note "mode=$MODE: $SFP = WAN (not in $BRS), eth4 stays in br-lan, wan.device=$SFP (changed=$CHG)"
+      ;;
+  esac
+  note "mode=$MODE up ($SFP)"
+}

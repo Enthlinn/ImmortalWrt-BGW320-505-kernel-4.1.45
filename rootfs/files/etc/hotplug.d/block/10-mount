@@ -1,0 +1,8 @@
+#!/bin/sh
+# task-56 v5: neutered. On this platform /data is mounted by S09bgw-data
+# (busybox mount, rw) and / is kernel-mounted; the image ships no mount
+# stanza, so /sbin/block hotplug has no legitimate job here. The original
+# line was:
+#   [ "$ACTION" = "add" -o "$ACTION" = "remove" ] && /sbin/block hotplug
+# File kept (comment + exit 0) to avoid apk ownership anomalies.
+exit 0

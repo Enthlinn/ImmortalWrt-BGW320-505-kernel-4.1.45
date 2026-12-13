@@ -1,0 +1,8 @@
+#!/bin/sh /etc/rc.common
+# Apply the "eth0 as LAN port" toggle once the bridges are up.
+START=95
+STOP=10
+start() {
+	[ -x /usr/sbin/bgw-eth0-lan ] || exit 0
+	logger -t bgw-eth0lan "$(/usr/sbin/bgw-eth0-lan apply 2>&1 | tr '\n' ' ')"
+}

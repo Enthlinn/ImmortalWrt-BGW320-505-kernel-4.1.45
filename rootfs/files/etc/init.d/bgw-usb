@@ -1,0 +1,47 @@
+#!/bin/sh /etc/rc.common
+# task-61 v8: USB host chain (order verified on hardware by lead, all rc=0):
+# usb-common -> usbcore -> bcm_usb -> ehci-hcd -> ehci-platform -> ohci-hcd -> ohci-platform.
+# Modules are already shipped in /lib/modules/4.1.51 (lead-corrected: the
+# ehci-*/ohci-* .ko were never missing). Idempotent + failure-tolerant:
+# USB must never block the system. Telemetry: /data/system/immortalwrt-usb.log.
+START=16
+STOP=98
+LOG=/data/system/immortalwrt-usb.log
+USB=/lib/modules/4.1.51/kernel/drivers/usb
+EX=/lib/modules/4.1.51/extra
+blog() {
+	m="BGW-USB: $*"
+	echo "$m" >> /dev/console 2>/dev/null
+	echo "$m" >> /dev/kmsg 2>/dev/null
+	[ -d /data/system ] && echo "$m" >> "$LOG" 2>/dev/null
+	return 0
+}
+loaded() { grep -qw "$1" /proc/modules; }
+try() { # $1 module name, rest = insmod args
+	m=$1; shift
+	if loaded "$m"; then blog "$m already loaded"; return 0; fi
+	insmod "$@" 2>/tmp/.bgwusb.err
+	rc=$?
+	blog "insmod $m rc=$rc"
+	[ -s /tmp/.bgwusb.err ] && blog "insmod $m stderr: $(head -c 200 /tmp/.bgwusb.err)"
+	dmesg | tail -20 >> "$LOG" 2>/dev/null
+	rm -f /tmp/.bgwusb.err
+	return $rc
+}
+boot() {
+	[ -d /data/system ] || mkdir -p /data/system 2>/dev/null
+	blog "=== bgw-usb start (START=16) ==="
+	try usb-common     "$USB/common/usb-common.ko"
+	try usbcore        "$USB/core/usbcore.ko"
+	try bcm_usb        "$EX/bcm_usb.ko"
+	try ehci-hcd       "$USB/host/ehci-hcd.ko"
+	try ehci-platform  "$USB/host/ehci-platform.ko"
+	try ohci-hcd       "$USB/host/ohci-hcd.ko"
+	try ohci-platform  "$USB/host/ohci-platform.ko"
+	blog "usb devices after chain: $(ls /sys/bus/usb/devices 2>/dev/null | tr '\n' ' ')"
+	blog "=== bgw-usb done (failures tolerated) ==="
+	return 0
+}
+start() { boot; }
+restart() { boot; }
+stop() { return 0; }

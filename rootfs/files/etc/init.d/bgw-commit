@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/bgw-commit -- task-72 (v12). Spawns the stable-uptime waiter
+# after multi-user; the waiter runs /lib/bgw-commit.sh commit once.
+START=99
+STOP=10
+
+boot() {
+	/lib/bgw-commit.sh arm
+}
+
+start() {
+	/lib/bgw-commit.sh arm
+}
+
+stop() {
+	/lib/bgw-commit.sh disarm
+}
+
+restart() {
+	/lib/bgw-commit.sh disarm
+	/lib/bgw-commit.sh arm
+}

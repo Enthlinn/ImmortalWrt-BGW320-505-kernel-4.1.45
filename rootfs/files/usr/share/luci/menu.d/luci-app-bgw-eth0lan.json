@@ -1,0 +1,13 @@
+{
+	"admin/network/bgw_eth0lan": {
+		"title": "eth0 as LAN",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "bgw_eth0lan/main"
+		},
+		"depends": {
+			"acl": [ "luci-app-bgw-eth0lan" ]
+		}
+	}
+}

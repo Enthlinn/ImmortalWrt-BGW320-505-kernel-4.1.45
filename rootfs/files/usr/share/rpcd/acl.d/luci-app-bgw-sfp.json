@@ -1,0 +1,7 @@
+{"luci-app-bgw-sfp":{"description":"Grant access to BGW320-505 SFP+/AE cage
+diagnostics, mode switching and WAN configuration","read":{"ubus":
+{"luci.bgw-sfp":["status","scan","diag","wan_get","set_mode","wan_set"]},
+"file":{"/data/bgw-wan-mode":["read"],"/etc/config/network":["read"],
+"/sys/class/net/sfp0/*":["read"],"/sys/class/net/eth5/*":["read"]}},
+"write":{"ubus":{"luci.bgw-sfp":["set_mode","wan_set"]},"file":{
+"/data/bgw-wan-mode":["write"],"/etc/config/network":["write"]}}}}

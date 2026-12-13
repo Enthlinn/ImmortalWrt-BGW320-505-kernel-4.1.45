@@ -1,0 +1,40 @@
+#!/bin/sh /etc/rc.common
+# bgw-resetbtn -- physical reset-button FACTORY-RESET daemon (v2: act on threshold).
+#
+# Behaviour (v2, user m06091 + m06100):
+#   * polls GPIO54 (active low) through a READ-ONLY /dev/mem mapping -- the vendor
+#     kernel has CONFIG_INPUT unset, so /etc/rc.button/reset never fires;
+#   * press edge -> log only (fsync).  NO intent file: a bump never resets;
+#   * hold >= 10000 ms (real CLOCK_MONOTONIC time) -> atomically park
+#       /data/.factory-reset-pending   (fallback /tmp/.bgw-p14/.factory-reset-pending)
+#     with held_ms >= threshold_ms (the ONLY condition preinit honours), then
+#     sync() and reboot(RB_AUTOBOOT) immediately -- the user sees the board reboot
+#     at ~10 s of holding instead of "nothing happens until I let go";
+#   * release before 10000 ms -> make sure the intent file does not exist and do
+#     NOT reboot; the hardware still cold-resets the box on its own, so a short
+#     press stays "reboot, no wipe".
+#
+# The wipe itself is still done by /lib/bgw-overlay.sh (bgw_ov_pending_reset) in
+# preinit of the NEXT boot, before the overlay is mounted, so the reset is
+# atomic w.r.t. boot.  The daemon never calls firstboot/jffs2reset, never opens
+# /dev/motopia and never writes /dev/mem.
+#
+# Log: /data/system/bgw-resetbtn.log (64 KiB + one .log.1), one fsync per line.
+#
+# START=96 keeps the old ordering (after network/wifi, before commit at S99).
+
+START=96
+STOP=05
+
+USE_PROCD=1
+
+start_service() {
+	procd_open_instance bgw-resetbtn
+	# Threshold is pinned HERE (not left to the compiled-in default) so an
+	# operator can see and change the 10 s in one place.
+	procd_set_param command /usr/sbin/bgw-resetbtn -t 10000 -m immediate
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}

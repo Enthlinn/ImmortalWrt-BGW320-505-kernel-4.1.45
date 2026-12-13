@@ -1,0 +1,25 @@
+#!/bin/sh /etc/rc.common
+
+START=35
+STOP=85
+USE_PROCD=1
+
+start_service() {
+	procd_open_instance
+	procd_set_param command /usr/sbin/odhcpd
+	# task-54 follow-up (lead m02825): musl 1.2.5 ignores /etc/ld.so.preload (no reader in libc.so),
+	# so LD_PRELOAD must reach the instance via procd env. Without it odhcpd calls getrandom(GRND_INSECURE)
+	# which the vendor 4.1.51 kernel rejects (-EINVAL; only GRND_NONBLOCK|GRND_RANDOM accepted).
+	procd_set_param env LD_PRELOAD=/lib/libfixrng.so
+	procd_set_param respawn
+	procd_close_instance
+}
+
+reload_service() {
+	procd_send_signal odhcpd
+}
+
+service_triggers()
+{
+	procd_add_reload_trigger "dhcp" "network" "system"
+}

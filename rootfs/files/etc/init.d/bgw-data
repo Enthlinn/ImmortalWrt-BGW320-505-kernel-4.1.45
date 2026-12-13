@@ -1,0 +1,56 @@
+#!/bin/sh /etc/rc.common
+# BGW320-505: p14 (/data) must be ready BEFORE S11bgw-modules.
+# WHY (task-50 root cause): vendor rdpa_mw needs a WRITABLE /data/scratchpad
+# at insmod time; without it the module chain dies and bcm_enet cleanup
+# Oopses -> BTRM reset. v1 ran this at START=12 (AFTER S11) => fatal.
+# START=9 => /etc/rc.d/S09bgw-data sorts before S10boot/S10system/S11*
+# regardless of locale (byte order; lead m02639 sanctioned START=9).
+# Logic shared with bgw-modules via /lib/bgw-data-ensure.sh (idempotent):
+#   rw mount p14 first (journal replay allowed); on failure fall back to
+#   ro,noload seed of scratchpad into a tmpfs /data (RAM-payload pattern).
+# Never blocks boot; every outcome is logged.
+# v3 (task-54 item 2): STATE must be derived from the FSTYPE COLUMN of
+# /proc/mounts ($3), not from the start of the line (line starts with the
+# device node, so v2's ext4*/tmpfs* case always fell through to "unknown";
+# observed on hardware: state=unknown mount=/dev/mmcblk0p14 /data ext4 rw...).
+START=9
+
+start() {
+	. /lib/bgw-data-ensure.sh
+	if bgw_data_ensure; then
+		M=$(bgw_data_state)
+		FST=$(echo "$M" | awk '{print $3}')
+		case "$FST" in
+			tmpfs*) STATE=tmpfs ;;
+			ext4*)  STATE="ext4 rw" ;;
+			*)      STATE=unknown ;;
+		esac
+	else
+		STATE=FAILED
+		M=$(bgw_data_state)
+	fi
+	MSG="BGW-DATA: state=$STATE mount=${M:-none}"
+	echo "$MSG"
+	echo "$MSG" >> /dev/console 2>/dev/null
+	mkdir -p /data/system 2>/dev/null
+	# task-59 item 1: boot-time log rotation. Cross-boot appends made these
+	# logs grow without bound (modules.log was 72 lines = 3 boots). Keep the
+	# previous boot's copy as *.1, let the appends below (data/alive) and
+	# S11bgw-modules (modules) recreate the current files. Runs in S09, i.e.
+	# strictly BEFORE S11bgw-modules writes modules.log (creation order kept).
+	# Failure-tolerant: a FAILED /data must not block boot.
+	for _bgwf in /data/system/immortalwrt-modules.log \
+	             /data/system/immortalwrt-alive.log \
+	             /data/system/immortalwrt-data.log; do
+		[ -f "$_bgwf" ] && mv -f "$_bgwf" "$_bgwf.1" 2>/dev/null
+	done
+	unset _bgwf
+	LOG=/data/system/immortalwrt-data.log
+	{ echo "$(date +%s) $MSG"; } >> "$LOG" 2>/dev/null
+	# A/B liveness proof: CFE clears sys_boots only when the p14 ext4
+	# superblock s_mnt_count/s_kbytes_written changed (dev_bcm63xx_emmc.c
+	# :1796-1808, REVIEW-install-ab.md T3). Only meaningful when STATE=rw;
+	# in tmpfs fallback the write lands on tmpfs (accepted tradeoff).
+	echo "$(date +%s) immortalwrt-25.12.2 emmc-install boot" >> /data/system/immortalwrt-alive.log 2>/dev/null
+	return 0
+}

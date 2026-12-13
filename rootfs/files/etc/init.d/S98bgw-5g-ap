@@ -1,0 +1,153 @@
+#!/bin/sh
+# S98bgw-5g-ap v3 (2026-11-30) -- v2 + netifd coexistence: bands whose
+# uci wireless.radioN.disabled=0 are owned by /lib/netifd/wireless.uc and skipped.
+#
+# Encryption is driven by ONE file on the persistent /data partition (never in
+# the rootfs image), one line per band:
+#     <iface>:<passphrase>[:wpa3]
+# e.g.  wl2:BgwTest2026          -> WPA2-PSK / CCMP / WPA-PSK
+#       wl2:BgwTest2026:wpa3     -> SAE + ieee80211w=1 (NOT yet tested on this dhd)
+#
+# No file, no line for that band, or a passphrase whose length is not 8..63:
+# that band stays OPEN (wpa=0) -- byte-for-byte the old behaviour.  If an
+# encrypted AP does not come up, this script rolls that band back to open and
+# logs it, so the AP can never fail to start because of wifi-secret.
+# The audit log records iface + mode + passphrase LENGTH only, never the secret.
+L=/opt/wifi/glibc/lib/ld-linux.so.3
+P=/opt/wifi/glibc/lib
+B=/opt/wifi/bin/hostapd.bin
+W=/opt/wifi/bin/wl
+D=/data/system
+SEC=$D/wifi-secret
+LOG=$D/bgw-wifi-enc.log
+note() {
+echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null
+}
+# keep the audit log small: rotate at 64 KiB, retain the last 16 KiB
+if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 65536 ]; then
+tail -c 16384 "$LOG" > "$LOG.tmp" 2>/dev/null && mv -f "$LOG.tmp" "$LOG"
+fi
+ap() {
+I=$1; C=$2; M=$3; S=$4
+# --- netifd coexistence (v3, 2026-11-30) ---------------------------------
+# If uci marks this band enabled (wireless.radioN.disabled=0), netifd's
+# /lib/netifd/wireless.uc owns it -> never start a second hostapd on it.
+# disabled=1 (or no wifi-device section) keeps the old behaviour: S98 owns it
+# and /data/system/wifi-secret still applies.
+case "$I" in wl0) R=radio0 ;; wl1) R=radio1 ;; wl2) R=radio2 ;; *) R= ;; esac
+if [ -n "$R" ] && [ "$(uci -q get wireless.$R.disabled)" = "0" ]; then
+note "$I: wireless.$R.disabled=0 -> netifd owns it, skipping"
+return 0
+fi
+# --- v4 (2026-11-30): bandwidth/channel from uci on the fallback path -----
+# Same mapping as netifd's /lib/netifd/wireless.uc chanspec_for(), so uci
+# wireless.radioN.{channel,htmode} stays the ONE source of truth even when
+# this script owns the band (radio disabled=1).  The driver keeps a wider
+# chanspec that user space programmed before hostapd starts (S15 pin gone).
+#   HT20/NOHT/VHT20/HE20 -> <chan>      HT40/VHT40/HE40 -> <chan>l
+#   VHT80/HE80           -> <chan>/80   VHT160/HE160   -> <chan>/160
+CS=
+if [ -n "$R" ]; then
+	UC=$(uci -q get wireless.$R.channel)
+	UM=$(uci -q get wireless.$R.htmode)
+	UH=$(uci -q get wireless.$R.hwmode)
+	[ -n "$UC" ] && C=$UC
+	case "$UH" in 11a) M=a ;; 11g) M=g ;; 11b) M=b ;; esac
+	case "$UM" in
+	HT40|VHT40|HE40) CS="${C}l" ;;
+	VHT80|HE80) CS="${C}/80" ;;
+	VHT160|HE160) CS="${C}/160" ;;
+	*) CS="$C" ;;
+	esac
+fi
+# -------------------------------------------------------------------------
+# Program the chanspec with the BSS down, then re-arm AP mode (the same order
+# wireless.uc uses; setting it on a live BSS is unreliable on this dhd).
+if [ -n "$CS" ]; then
+	$W -i "$I" ap 0 >/dev/null 2>&1
+	$W -i "$I" chanspec "$CS" >/dev/null 2>&1
+	$W -i "$I" ap 1 >/dev/null 2>&1
+fi
+F2=$D/hapd.$I.conf
+PW=; W3=; NL=0
+if [ -s "$SEC" ]; then
+LN=$(while IFS= read -r l; do
+case "$l" in ''|'#'*) continue ;; esac
+case "$l" in "$I":*) printf '%s' "$l"; break ;; esac
+done < "$SEC" 2>/dev/null)
+if [ -n "$LN" ]; then
+PW=${LN#"$I":}
+case "$PW" in *:wpa3) W3=1; PW=${PW%:wpa3} ;; esac
+# drop CR and surrounding blanks (read+IFS trims space/tab)
+PW=$(printf '%s\n' "$PW" | { read -r x; printf '%s' "$x"; } 2>/dev/null)
+NL=${#PW}
+if [ "$NL" -lt 8 ] || [ "$NL" -gt 63 ]; then
+note "$I: invalid passphrase length ($NL) -> open"
+PW=; W3=; NL=0
+fi
+fi
+fi
+[ -n "$PW" ] && ENC=1 || ENC=0
+mkconf() {
+echo interface=$I > $F2
+echo driver=nl80211 >> $F2
+echo ssid=$S >> $F2
+echo hw_mode=$M >> $F2
+echo channel=$C >> $F2
+if [ "$1" = 1 ]; then
+echo wpa=2 >> $F2
+if [ "$W3" = 1 ]; then
+echo wpa_key_mgmt=SAE >> $F2
+echo ieee80211w=1 >> $F2
+else
+echo wpa_key_mgmt=WPA-PSK >> $F2
+fi
+echo rsn_pairwise=CCMP >> $F2
+printf 'wpa_passphrase=%s\n' "$PW" >> $F2
+else
+echo wpa=0 >> $F2
+fi
+echo auth_algs=1 >> $F2
+}
+start() {
+$L --library-path $P $B -B -f "$D/hapd-$I.log" "$F2"
+sleep 3
+}
+bssup() {
+$W -i "$I" bss 2>/dev/null | grep -q 'up'
+}
+brctl delif br-lan $I 2>/dev/null
+ip link set $I down
+mkconf $ENC
+start
+if [ "$ENC" = 1 ]; then
+n=0
+until bssup; do
+n=$((n+1))
+[ $n -ge 3 ] && break
+sleep 2
+done
+if ! bssup; then
+note "$I: wpa=2 did not come up -> rollback to open"
+for p in $(pgrep -f hostapd.bin 2>/dev/null); do
+grep -qa "hapd.$I.conf" /proc/$p/cmdline 2>/dev/null && kill $p 2>/dev/null
+done
+sleep 1
+ip link set $I down
+mkconf 0
+start
+ENC=0; PW=; NL=0
+fi
+fi
+if [ "$ENC" = 1 ]; then
+if [ "$W3" = 1 ]; then note "$I: wpa=2 SAE passlen=$NL"; else note "$I: wpa=2 WPA2-PSK passlen=$NL"; fi
+else
+note "$I: wpa=0 (open)"
+fi
+brctl addif br-lan $I
+ip link set $I up
+}
+ap wl2 6 g BGW-2.4G
+ap wl0 36 a BGW-5.4G
+ap wl1 149 a BGW-5.8G
+exit 0

@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+# BGW320-505: anon-mount guard, init.d level (task-59 item 2).
+# WHY: v5 kills anon-mounting four ways (11-anonmount removed,
+# zz-bgw-noanonmount uci-default, fstab boot() neutered, hotplug 10-mount
+# no-op) -- but uci-defaults run ONCE and self-delete, so an 'apk upgrade'
+# of automount/block-mount would resurrect 11-anonmount with no second line
+# of defense. This service re-asserts the gates on EVERY boot (idempotent,
+# never blocks: every uci call is -q with || true).
+# See also /etc/bgw-preload.list (libfixrng injection registry, item 3).
+START=08
+STOP=98
+
+bgw_noanon_apply() {
+	uci -q set fstab.@global[0].anon_mount=0 || true
+	uci -q set fstab.@global[0].auto_mount=0 || true
+	if uci -q get system.@imm_init[0] >/dev/null 2>&1; then
+		uci -q set system.@imm_init[0].anon_mount=0 || true
+	fi
+	uci -q commit fstab || true
+	uci -q commit system || true
+	return 0
+}
+
+boot() { bgw_noanon_apply; }
+start() { bgw_noanon_apply; }
+restart() { bgw_noanon_apply; }

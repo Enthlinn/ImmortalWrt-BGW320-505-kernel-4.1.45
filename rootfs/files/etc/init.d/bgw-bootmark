@@ -1,0 +1,13 @@
+#!/bin/sh /etc/rc.common
+# bgw-bootmark -- 每次开机记一笔（/data/boot.id 自增 + /data/boot.log），
+# 用来区分「自发重启」和「人工重启/断电」：boot.id 增长而没人按复位键 = 自发。
+#
+# START=14：/data 由 S09bgw-data 负责挂好（bgw_data_ensure），所以 14 一定在它之后；
+# 又早于 S15bgw-wifi，与板侧原行为（S15bgw-wifi 开头调一次 bootmark）等价。
+# 一次性任务，不用 procd：跑完就退，失败不阻塞启动。
+START=14
+
+start() {
+	[ -x /usr/sbin/bgw-bootmark ] || exit 0
+	/usr/sbin/bgw-bootmark
+}

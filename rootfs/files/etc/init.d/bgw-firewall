@@ -1,0 +1,35 @@
+#!/bin/sh /etc/rc.common
+# BGW320-505 —— 路由模式（eth0=WAN / br-lan=LAN / nftables NAT）下**停用** legacy 防火墙。
+#
+# 原脚本备份：/data/pkg-backup-router/bgw-firewall.running
+#   （原版每行 insmod 都写死 /lib/modules/4.1.51/kernel/net/{net,ipv4}/netfilter/，
+#     而本机内核是 4.1.45 ⇒ 全部 vermagic 不匹配失败，开机刷 30+ 行失败日志，
+#     并且 ip_tables 永远加载不上，/proc/net/ip_tables_names 不存在。）
+#
+# 为什么不是「把 4.1.51 改成 4.1.45 继续跑 fw3」：
+#   * 路径确实可改：legacy 模块在 /lib/modules/4.1.45/extra/ 下齐全
+#     （ip_tables/iptable_filter/iptable_nat/ipt_MASQUERADE/xt_* 共 33 个 .ko，
+#       /opt/fw321/fw3 也在），改完就不会再刷屏；
+#   * 但 fw3 会安装一整套 legacy iptables 规则，其 forward 默认 policy 是
+#     REJECT；本机路由模式的放行规则在 nftables（/etc/nftables.d/bgw-nat.nft，
+#     同一 netfilter forward hook、priority 0）。两套防火墙并存时 legacy 的
+#     REJECT 会把要 NAT 转发的包丢掉，且谁先注册谁先生效 —— 等于自己拆自己。
+#   ⇒ 按任务书「若它还有别的失败逻辑导致网络起不来，直接改成 exit 0 + 打一行
+#     日志」的授权，这里整段停用：不做任何 iptables 操作，只留一条日志。
+#   ⇒ 想恢复 legacy 防火墙：cp /data/pkg-backup-router/bgw-firewall.running \
+#      /etc/init.d/bgw-firewall 并把其中的 4.1.51 改成 4.1.45。
+START=25
+STOP=90
+
+start() {
+	msg="BGW-FIREWALL: disabled by router-mode (nftables: /etc/nftables.d/bgw-nat.nft)"
+	logger -t bgw-firewall "$msg" 2>/dev/null
+	echo "$msg" >> /dev/console 2>/dev/null
+	mkdir -p /data/system 2>/dev/null
+	echo "$(date '+%F %T') $msg" >> /data/system/bgw-nft.log 2>/dev/null
+	return 0
+}
+
+stop() {
+	return 0
+}

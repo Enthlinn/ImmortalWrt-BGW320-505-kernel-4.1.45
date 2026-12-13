@@ -1,0 +1,152 @@
+#!/bin/sh /etc/rc.common
+# BGW320-505 —— 路由模式：NAT(masquerade) + forward 规则持久化。
+#
+# START=21：在 S20network 之后（br-lan / eth0 已建立），在 S25bgw-firewall 之前。
+#
+# ★ 重要实测坑（2026-11-28）：内核 4.1.45 的 nf_tables 在**刚 insmod 完的第一次**
+#   `nft -f` 上出现过「rc=0 但规则体被静默丢弃」——表/链建出来了，masquerade 和
+#   forward 规则一条都没进内核，而 nft 仍然返回 0。因此本脚本绝不信任 rc：
+#   应用后必须 `nft list ruleset | grep -q masquerade` 复验，失败重试 3 次，
+#   仍失败则退回逐条 `nft add`（逐条方式实测 100% 可靠）。
+# 幂等：每次都 flush ruleset 再整份加载。
+# 失败只记日志，绝不阻塞开机（SSH 优先）。
+#
+# ★ IPv6/NAT66（2026-12-03）：规则文件同一份里多了 table ip6 nat / ip6 filter，
+#   复验必须同时看到 IPv4 的 masquerade 和 IPv6 的 `ip6 saddr fd00::/8 masquerade`；
+#   逐条兜底路径也补了 ip6 表，避免兜底时把 IPv6 NAT 弄丢。
+START=21
+
+RULES=/etc/nftables.d/bgw-nat.nft
+LOG=/data/system/bgw-nft.log
+
+blog() {
+	echo "$1"
+	echo "$1" >> /dev/console 2>/dev/null
+	mkdir -p /data/system 2>/dev/null
+	echo "$1" >> "$LOG" 2>/dev/null
+	return 0
+}
+
+# 复验必须同时满足：
+#  1) IPv4 masquerade 在（出方向 SNAT）；
+#  2) nat 表（ip 族）里有一条 prerouting 链在（4.1 内核靠它在
+#     nft_chain_nat_ipv4 里注册反向 NAT 钩子；少了它回程不反解，NAT 一条都不通）；
+#  3) IPv6 masquerade 在（NAT66 生效）；
+#  4) ip6 nat 里也有一条 prerouting 链（同上，nft_chain_nat_ipv6）；
+#  5) v20: ip / ip6 各有一条 input 链（WAN 管理面关闭的唯一执行者）——
+#     少了它 dropbear/uhttpd 绑错地址时 WAN 侧就能连上，等于白改。
+nft_ok() {
+	nft list ruleset 2>/dev/null | grep -q 'masquerade' || return 1
+	nft list ruleset 2>/dev/null | grep -q 'ip6 saddr fd00::/8 masquerade' || return 1
+	nft list table ip nat 2>/dev/null | grep -q 'hook prerouting' || return 1
+	nft list table ip6 nat 2>/dev/null | grep -q 'hook prerouting' || return 1
+	nft list table ip filter 2>/dev/null | grep -q 'hook input' || return 1
+	nft list table ip6 filter 2>/dev/null | grep -q 'hook input' || return 1
+	return 0
+}
+
+apply_file() {
+	nft -f "$RULES" 2>/tmp/bgw-nat.err
+	rc=$?
+	if [ $rc -ne 0 ]; then
+		blog "BGW-NAT: nft -f rc=$rc: $(tr '\n' ' ' < /tmp/bgw-nat.err 2>/dev/null)"
+	fi
+	rm -f /tmp/bgw-nat.err
+	return $rc
+}
+
+# 逐条兜底：不依赖批量解析
+apply_steps() {
+	blog "BGW-NAT: fallback -> 逐条 nft add"
+	nft flush ruleset 2>/dev/null
+
+	# ---- IPv4 ----
+	nft add table ip nat 2>/dev/null
+	nft 'add chain ip nat prerouting { type nat hook prerouting priority -100 ; }' 2>/dev/null
+	nft 'add chain ip nat postrouting { type nat hook postrouting priority 100 ; }' 2>/dev/null
+	# v20: WAN 既可能是 eth0（gbe/lan-ae*）也可能是 sfp0（wan-ae/wan-ae25）。
+	# 与 /etc/nftables.d/bgw-nat.nft 保持同一组接口，两个方向各两条。
+	nft add rule ip nat postrouting oifname '"eth0"' masquerade 2>/dev/null
+	nft add rule ip nat postrouting oifname '"sfp0"' masquerade 2>/dev/null
+	nft add table ip filter 2>/dev/null
+	# v20: input policy drop（只认 LAN 管理面 + DHCP 客户端 + ICMP 差错）
+	nft 'add chain ip filter input { type filter hook input priority 0 ; policy drop ; }' 2>/dev/null
+	nft add rule ip filter input iifname '"lo"' accept 2>/dev/null
+	nft add rule ip filter input ct state established,related accept 2>/dev/null
+	nft add rule ip filter input ct state invalid drop 2>/dev/null
+	nft add rule ip filter input iifname '"br-lan"' accept 2>/dev/null
+	nft add rule ip filter input udp dport 68 accept 2>/dev/null
+	nft 'add rule ip filter input icmp type { destination-unreachable, time-exceeded } accept' 2>/dev/null
+	nft 'add chain ip filter forward { type filter hook forward priority 0 ; }' 2>/dev/null
+	nft add rule ip filter forward ct state established,related accept 2>/dev/null
+	nft add rule ip filter forward iifname '"br-lan"' oifname '"eth0"' accept 2>/dev/null
+	nft add rule ip filter forward iifname '"br-lan"' oifname '"sfp0"' accept 2>/dev/null
+	nft add rule ip filter forward iifname '"eth0"' oifname '"br-lan"' ct state established,related accept 2>/dev/null
+	nft add rule ip filter forward iifname '"sfp0"' oifname '"br-lan"' ct state established,related accept 2>/dev/null
+
+	# ---- IPv6 / NAT66 ----
+	nft add table ip6 nat 2>/dev/null
+	nft 'add chain ip6 nat prerouting { type nat hook prerouting priority -100 ; }' 2>/dev/null
+	nft 'add chain ip6 nat postrouting { type nat hook postrouting priority 100 ; }' 2>/dev/null
+	nft add rule ip6 nat postrouting oifname '"eth0"' ip6 saddr fd00::/8 masquerade 2>/dev/null
+	nft add rule ip6 nat postrouting oifname '"sfp0"' ip6 saddr fd00::/8 masquerade 2>/dev/null
+	nft add table ip6 filter 2>/dev/null
+	# v20: input policy drop（ICMPv6 全放行 —— RA/RS/NS/NA 必需）
+	nft 'add chain ip6 filter input { type filter hook input priority 0 ; policy drop ; }' 2>/dev/null
+	nft add rule ip6 filter input iifname '"lo"' accept 2>/dev/null
+	nft add rule ip6 filter input ct state established,related accept 2>/dev/null
+	nft add rule ip6 filter input ct state invalid drop 2>/dev/null
+	nft add rule ip6 filter input iifname '"br-lan"' accept 2>/dev/null
+	nft add rule ip6 filter input udp dport 546 accept 2>/dev/null
+	nft add rule ip6 filter input meta l4proto ipv6-icmp accept 2>/dev/null
+	nft 'add chain ip6 filter forward { type filter hook forward priority 0 ; }' 2>/dev/null
+	nft add rule ip6 filter forward ct state established,related accept 2>/dev/null
+	nft add rule ip6 filter forward iifname '"br-lan"' oifname '"sfp0"' accept 2>/dev/null
+	nft add rule ip6 filter forward iifname '"sfp0"' oifname '"br-lan"' accept 2>/dev/null
+	nft add rule ip6 filter forward iifname '"br-lan"' oifname '"eth0"' accept 2>/dev/null
+	nft add rule ip6 filter forward iifname '"eth0"' oifname '"br-lan"' accept 2>/dev/null
+	nft_ok
+}
+
+start() {
+	mkdir -p /data/system 2>/dev/null
+	blog "BGW-NAT: begin"
+
+	# 转发开关（sysctl.d 已持久化，这里再兜一次，防 sysctl 服务未跑）
+	echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
+	echo 1 > /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null
+	blog "BGW-NAT: ip_forward=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null) ipv6_forwarding=$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null)"
+
+	if [ ! -f "$RULES" ]; then
+		blog "BGW-NAT: SKIP 规则文件不存在：$RULES"
+		return 0
+	fi
+	if [ ! -x /usr/sbin/nft ] && [ ! -x /sbin/nft ]; then
+		blog "BGW-NAT: SKIP nft 用户态不存在"
+		return 0
+	fi
+
+	i=0
+	while [ $i -lt 3 ]; do
+		i=$((i + 1))
+		apply_file
+		if nft_ok; then
+			blog "BGW-NAT: OK ruleset 已生效（第 $i 次尝试）"
+			return 0
+		fi
+		blog "BGW-NAT: 第 $i 次应用后复验未看到完整 NAT（v4 masquerade / v6 masquerade），重试"
+		sleep 1
+	done
+
+	if apply_steps && nft_ok; then
+		blog "BGW-NAT: OK ruleset 已生效（逐条兜底）"
+	else
+		blog "BGW-NAT: FAIL ruleset 仍不完整，需人工介入"
+	fi
+	return 0
+}
+
+stop() {
+	nft flush ruleset 2>/dev/null
+	return 0
+}

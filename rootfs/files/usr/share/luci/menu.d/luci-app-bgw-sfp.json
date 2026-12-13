@@ -1,0 +1,13 @@
+{
+	"admin/network/bgw-sfp": {
+		"title": "SFP / 10G 光笼",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "bgw-sfp/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-bgw-sfp" ]
+		}
+	}
+}

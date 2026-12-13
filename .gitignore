@@ -5,9 +5,6 @@
 *.o
 *.o.*
 *.cmd
-.*.cmd
-.*.d
-*.d
 *.mod.c
 *.mod.o
 *.symvers
