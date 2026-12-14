@@ -33,8 +33,18 @@ done
 # 会独占 /proc/kmsg（单消费者），读它等于跟 logd 抢，日志会断。/dev/kmsg 支持
 # 多读者，所以用 cat 落到 /data（掉电后还能取证）。形态与板上 12-13 那版一致。
 ( k=/data/kmsg-$(date +%H%M%S).log; cat /dev/kmsg >> "$k" & )
+# MAC 不写死：从板载 eth0 的硬件 MAC 派生（三路无线 = 基址 +2/+6/+10），
+# 这样公开仓库里不需要任何真实 MAC，镜像换板也能自动正确；读不到才退回占位值。
+HW_MAC=$(cat /sys/class/net/eth0/address 2>/dev/null)
+case "$HW_MAC" in
+	[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]) : ;;
+	*) HW_MAC=02:00:00:00:00:37 ;;
+esac
+MAC_PREFIX=$(echo "$HW_MAC" | cut -d: -f1-5)
+MAC_LAST=$(printf '%d' "0x$(echo "$HW_MAC" | cut -d: -f6)")
+echo "bgw-wifi: hw MAC base $HW_MAC"
 insmod "$MOD/dhd17.ko" iface_name=wl dhd_console_ms=250 instance_base=0 \
-	dhd_mac_base=02:00:00:00:00:37 || echo "insmod dhd17 FAILED"
+	dhd_mac_base="$HW_MAC" || echo "insmod dhd17 FAILED"
 
 i=0
 while [ $i -lt 45 ] && [ ! -e /sys/class/net/wl2/address ]; do sleep 1; i=$((i+1)); done
@@ -42,7 +52,7 @@ while [ $i -lt 45 ] && [ ! -e /sys/class/net/wl2/address ]; do sleep 1; i=$((i+1
 
 # dongle 侧 MAC：A 路（nvram macaddr）实测固件不认，必须显式写一次；幂等
 for n in 0 1 2; do
-	mac=$(printf '02:00:00:00:00:%02x' $((0x39 + 4*n))); $WL -i wl$n cur_etheraddr $mac
+	mac=$(printf '%s:%02x' "$MAC_PREFIX" $((MAC_LAST + 2 + 4*n))); $WL -i wl$n cur_etheraddr $mac
 	$WL -i wl$n cur_etheraddr $mac
 done
 
