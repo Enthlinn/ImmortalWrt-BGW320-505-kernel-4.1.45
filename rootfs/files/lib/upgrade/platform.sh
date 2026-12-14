@@ -60,11 +60,17 @@
 #     squashfs 超级块 block_size/compression；W1 里再断言一次（防 -F 绕过）。
 #   - 这些改动不影响既有 W1/W2/W3 写序与 A/B 回退语义（V4/V5 真机已验证）。
 
+# stage2（RAM root）里 **没有 tr**（实机报 "do_stage2: line 103: tr: not found"），
+# 所以大小写转换一律用 awk tolower()，awk 在 stage2 里是可用的。
+bgw_lower() {
+	awk '{ printf "%s", tolower($0) }' 2>/dev/null
+}
+
 # lowercase hex of <count> bytes at <skip> of <file> (busybox has no od; this
 # reads hexdump -C and stops before the ASCII column).
 bgw_hexbytes() { # <file> <skip> <count>
 	dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null | hexdump -C | awk '
-		{ for (i = 2; i <= NF; i++) { if ($i ~ /\|/) break; printf "%s", $i } }' | tr 'A-F' 'a-f'
+		{ for (i = 2; i <= NF; i++) { if ($i ~ /\|/) break; printf "%s", $i } }' | bgw_lower
 }
 
 # ---- optional pre-write md5 reference gate --------------------------------
@@ -93,14 +99,14 @@ bgw_md5_valid_hex() {
 bgw_expected_md5() { # <image>
 	local img="$1" f hex
 	if [ -n "${BGW_IMAGE_MD5:-}" ]; then
-		hex=$(printf '%s' "$BGW_IMAGE_MD5" | tr 'A-F' 'a-f')
+		hex=$(printf '%s' "$BGW_IMAGE_MD5" | bgw_lower)
 		bgw_md5_valid_hex "$hex" || { echo "bgw-sysupgrade: BGW_IMAGE_MD5 malformed (want 32 hex)" >&2; return 1; }
 		printf '%s\n' "$hex"
 		return 0
 	fi
 	for f in /tmp/sysupgrade.md5 "$img.md5"; do
 		[ -f "$f" ] || continue
-		hex=$(awk 'NR==1{print $1}' "$f" 2>/dev/null | tr 'A-F' 'a-f')
+		hex=$(awk 'NR==1{print $1}' "$f" 2>/dev/null | bgw_lower)
 		bgw_md5_valid_hex "$hex" || { echo "bgw-sysupgrade: $f malformed (first field is not 32 hex)" >&2; return 1; }
 		printf '%s\n' "$hex"
 		return 0
