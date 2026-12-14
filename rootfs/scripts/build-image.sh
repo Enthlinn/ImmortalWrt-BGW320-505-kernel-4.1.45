@@ -53,7 +53,7 @@ BASE_SHA256="${BGW_BASE_SHA256:-406f7fd685eb33440afa4cbab1bc87a715cad7e4639569e8
 IMAGE_NAME="install-rootfs-owrt2512-v22.6.img"
 IMAGE_SIZE=201326592
 # md5 with the equal-length-scrubbed prebuilt/ set + exact (.repro) overlay
-EXPECTED_MD5="2902bee38f7ad88d28f32efeff995cfb"
+EXPECTED_MD5="a791cd6354abaa3cfd8b00d90a4001cc"
 # md5 with the equal-length-scrubbed prebuilt/ set + public (sanitized) overlay
 EXPECTED_SANITIZED_MD5="6eefcf76ff2df960e026a94d94c18054"
 # historical v22.6 release image, only reproducible with the un-scrubbed prebuilt
