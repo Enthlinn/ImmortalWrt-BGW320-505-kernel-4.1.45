@@ -2,50 +2,50 @@
 # Automatically generated file -- do not modify manually
 
 menu "LPORT_SERDES"
-source "../../bcmdrivers/broadcom/char/lport_serdes/Kconfig.autodetect"
+source "../bcmdrivers/broadcom/char/lport_serdes/Kconfig.autodetect"
 endmenu 
 
 menu "BUZZZ"
-source "../../bcmdrivers/broadcom/char/buzzz/Kconfig.autodetect"
+source "../bcmdrivers/broadcom/char/buzzz/Kconfig.autodetect"
 endmenu 
 
 menu "PON_DRV"
-source "../../bcmdrivers/broadcom/char/pon_drv/Kconfig.autodetect"
+source "../bcmdrivers/broadcom/char/pon_drv/Kconfig.autodetect"
 endmenu 
 
 menu "MCAST"
-source "../../bcmdrivers/opensource/char/mcast/Kconfig.autodetect"
+source "../bcmdrivers/opensource/char/mcast/Kconfig.autodetect"
 endmenu 
 
 menu "SPU"
-source "../../bcmdrivers/opensource/char/spudd/Kconfig.autodetect"
+source "../bcmdrivers/opensource/char/spudd/Kconfig.autodetect"
 endmenu 
 
 menu "PDC"
-source "../../bcmdrivers/opensource/char/pdc/Kconfig.autodetect"
+source "../bcmdrivers/opensource/char/pdc/Kconfig.autodetect"
 endmenu 
 
 menu "CRYPTODEV"
-source "../../bcmdrivers/opensource/char/cryptodev/Kconfig.autodetect"
+source "../bcmdrivers/opensource/char/cryptodev/Kconfig.autodetect"
 endmenu 
 
 menu "CRYPTOFLOW_TDRV"
-source "../../bcmdrivers/opensource/char/tzdrv/cryptoflow_tdrv/Kconfig.autodetect"
+source "../bcmdrivers/opensource/char/tzdrv/cryptoflow_tdrv/Kconfig.autodetect"
 endmenu 
 
 menu "CPULOAD_TDRV"
-source "../../bcmdrivers/opensource/char/tzdrv/cpuload_tdrv/Kconfig.autodetect"
+source "../bcmdrivers/opensource/char/tzdrv/cpuload_tdrv/Kconfig.autodetect"
 endmenu 
 
 menu "ASTRA_TDRV"
-source "../../bcmdrivers/opensource/char/tzdrv/astra_tdrv/Kconfig.autodetect"
+source "../bcmdrivers/opensource/char/tzdrv/astra_tdrv/Kconfig.autodetect"
 endmenu 
 
 menu "ASTRA_DRV"
-source "../../bcmdrivers/opensource/char/tzdrv/bcm_astra/Kconfig.autodetect"
+source "../bcmdrivers/opensource/char/tzdrv/bcm_astra/Kconfig.autodetect"
 endmenu 
 
 menu "TZIOC_TDRV"
-source "../../bcmdrivers/opensource/char/tzdrv/tzioc_tdrv/Kconfig.autodetect"
+source "../bcmdrivers/opensource/char/tzdrv/tzioc_tdrv/Kconfig.autodetect"
 endmenu 
 
