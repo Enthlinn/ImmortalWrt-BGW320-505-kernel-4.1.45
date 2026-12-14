@@ -171,7 +171,12 @@ check_md5() {
 }
 check_md5 "lib/modules/4.1.45/extra/bcm_enet.ko"  57ad641ba829b384957f16b75ecf3567
 check_md5 "lib/modules/4.1.45/extra/pktflow.ko"   6bdd77ebff2caf6b60c75ca02437cc83
-check_md5 "lib/modules/4.1.45/extra/rdpa.ko"      0dd7deb1ce53f183b42884b28b7551ce
+# rdpa.ko: prebuilt/patches/mk-rdpa-noprint.py turns bgw_txh_summary() into a
+# plain "ret" so the per-2s "bgw-txh:" summary stops flooding the console and
+# /dev/kmsg (the data path is untouched).  The rebuilt rdpa from the source tree
+# breaks eth4 TX, so the fix is a 4-byte patch on the shipped binary.
+# Override with BGW_EXPECT_RDPA_MD5 to build the unpatched variant.
+check_md5 "lib/modules/4.1.45/extra/rdpa.ko"      "${BGW_EXPECT_RDPA_MD5:-cfac08cb376afc1a83c7887d5cb61b87}"
 # dhd17.ko is the v22.2 board build in the sanitized tree; the historical
 # (exact) image carries the same bytes, so this pin holds in both profiles.
 check_md5 "lib/modules/4.1.45/extra/dhd17.ko"     a8b59d2dcc9f7b71bb824bd9fe50ba03
