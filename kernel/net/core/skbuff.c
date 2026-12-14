@@ -43,6 +43,7 @@
 #include <linux/kernel.h>
 #include <linux/kmemcheck.h>
 #include <linux/mm.h>
+#include <linux/vmalloc.h>
 #include <linux/interrupt.h>
 #include <linux/in.h>
 #include <linux/inet.h>
@@ -982,7 +983,14 @@ static void skb_release_head_state(struct sk_buff *skb)
 			dump_stack();
 			skb->destructor = NULL;
 		}
-		if (bwg_badskb_dbg < 8 && skb->head && !virt_addr_valid(skb->head)) {
+		/* virt_addr_valid() is arm64's linear-map test only, so a
+		 * vmalloc-backed head (netlink_alloc_large_skb / vmap buffers,
+		 * e.g. the nft ruleset being installed at boot) looks "bad".
+		 * Accept the vmalloc range explicitly: every boot used to print
+		 * two of these with a full call trace while nft loaded its
+		 * ruleset, and they were false positives. */
+		if (bwg_badskb_dbg < 8 && skb->head &&
+		    !virt_addr_valid(skb->head) && !is_vmalloc_addr(skb->head)) {
 			bwg_badskb_dbg++;
 			pr_err("bgw-skb: bad head=%px skb=%px destructor=%px len=%u\n",
 			       skb->head, skb, (void *)d, skb->len);
