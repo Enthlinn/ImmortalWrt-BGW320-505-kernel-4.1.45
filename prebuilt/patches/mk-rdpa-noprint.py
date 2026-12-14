@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""Silence rdpa's per-2s "bgw-txh:" summary line by patching the deployed binary.
+"""Silence rdpa's per-2s "bgw-txh:" summary line by patching a shipped binary.
 
-Target: the rdpa.ko currently installed on the board (md5 0dd7deb1ce53f183b42884b28b7551ce,
-4,590,712 B).  The source tree in work/rnr-port does NOT rebuild to this binary, and a
-rebuilt rdpa breaks eth4 TX (tx_packets stays 0), so we patch the shipped bytes instead.
+SUPERSEDED -- kept for the record; do not use for new images.  The silence is
+now compiled in from source: work/sdk-build-41 (the tree the board's rdpa
+actually came from) carries bgw_txhold.c with a bgw_txh_print_ms parameter
+(default 0), and its rebuild reproduces the board's binary once the two local
+"optimisation" reversions are applied.  New images ship that build
+(rdpa.ko md5 5ad0f0f32095e20b327449c584a95ee9) instead of 0dd7deb1 + this patch.
 
-Patch: bgw_txh_summary() at .text+0x8ba0 (file 0x8c08) starts with
-          0xd10583ff  sub sp, sp, #0x160
-       we replace it with
-          0xd65f03c0  ret
-       The function only reads counters, resets them and calls pr_info(); it is called
-       from the backup-drain kthread under a jiffies test.  Returning immediately drops
-       the periodic line and keeps every counter; the data path is untouched.
+History, for anyone reviving the approach: the board's rdpa was
+0dd7deb1ce53f183b42884b28b7551ce (4,590,712 B).  bgw_txh_summary() lives at
+.text+0x8ba0 (file 0x8c08) and opens with
+
+            0xd10583ff   sub sp, sp, #0x160
+
+The function only reads counters, resets them and calls pr_info(); it is the
+body of the backup-drain thread's "if (time_after_eq(...))" branch.  Replacing
+the first instruction with a bare ret stops the periodic line and leaves every
+other line of the hold path untouched (cmp -l: four bytes differ, nothing else).
 
 Usage: python3 mk-rdpa-noprint.py rdpa.0dd7deb1.ko [out.ko]
 """

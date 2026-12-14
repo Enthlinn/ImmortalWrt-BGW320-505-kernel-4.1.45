@@ -176,7 +176,7 @@ check_md5 "lib/modules/4.1.45/extra/pktflow.ko"   6bdd77ebff2caf6b60c75ca02437cc
 # /dev/kmsg (the data path is untouched).  The rebuilt rdpa from the source tree
 # breaks eth4 TX, so the fix is a 4-byte patch on the shipped binary.
 # Override with BGW_EXPECT_RDPA_MD5 to build the unpatched variant.
-check_md5 "lib/modules/4.1.45/extra/rdpa.ko"      "${BGW_EXPECT_RDPA_MD5:-cfac08cb376afc1a83c7887d5cb61b87}"
+check_md5 "lib/modules/4.1.45/extra/rdpa.ko"      "${BGW_EXPECT_RDPA_MD5:-5ad0f0f32095e20b327449c584a95ee9}"
 # dhd17.ko is the v22.2 board build in the sanitized tree; the historical
 # (exact) image carries the same bytes, so this pin holds in both profiles.
 check_md5 "lib/modules/4.1.45/extra/dhd17.ko"     a8b59d2dcc9f7b71bb824bd9fe50ba03
