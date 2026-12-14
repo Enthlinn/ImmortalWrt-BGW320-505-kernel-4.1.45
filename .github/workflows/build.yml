@@ -55,7 +55,9 @@ jobs:
             out/Image
             out/*.dtb
             out/vmlinux.bin
+            out/vmlinux.lz
             out/vmlinux.lz.raw
+            out/cmplzma.build.log
             out/vmlinux.stripped
             kernel/include/generated/compile.h
           if-no-files-found: error

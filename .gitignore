@@ -35,3 +35,7 @@ Module.symvers
 *.dtc.tmp
 *.pre.tmp
 /etc/.*.tmp
+hostTools/cmplzma
+hostTools/cmplzma.o
+hostTools/lzmacmd
+hostTools/lzma457/

@@ -129,11 +129,20 @@ if [ -f "$KERNEL_DIR/vmlinux" ]; then
 	"$TC_BIN/${CROSS_COMPILE}strip" --remove-section=.note --remove-section=.comment \
 		-o "$OUT/vmlinux.stripped" "$KERNEL_DIR/vmlinux" 2>/dev/null || true
 	"$TC_BIN/${CROSS_COMPILE}objcopy" -O binary "$OUT/vmlinux.stripped" "$OUT/vmlinux.bin" 2>/dev/null || true
-	if command -v xz >/dev/null 2>&1 && [ -f "$OUT/vmlinux.bin" ]; then
-		xz --format=lzma -9 -T1 -c "$OUT/vmlinux.bin" > "$OUT/vmlinux.lz.raw"
-		# NOTE: the SDK wraps this stream with its host tool "cmplzma -k" into
-		# the BCM tagged vmlinux.lz that CFE/bcmImageBuilder accept.  cmplzma
-		# is SDK host binary and is not part of this repository.
+	if [ -f "$OUT/vmlinux.bin" ]; then
+		# The CFE/bcmImageBuilder format is produced by the SDK host tool
+		# "cmplzma -k"; its sources live in hostTools/ (cmplzma.cpp plus the
+		# lzma 4.57 LZMA_Alone it shells out to).
+		if make -C "$REPO/hostTools" build_cmplzma >"$OUT/cmplzma.build.log" 2>&1 \
+		   && [ -x "$REPO/hostTools/cmplzma" ] \
+		   && "$REPO/hostTools/cmplzma" -k -2 -lzma "$OUT/vmlinux.stripped" "$OUT/vmlinux.bin" "$OUT/vmlinux.lz" >>"$OUT/cmplzma.build.log" 2>&1; then
+			echo "vmlinux.lz: $(stat -c%s "$OUT/vmlinux.lz") bytes (cmplzma -k -2 -lzma)"
+		else
+			echo "cmplzma unavailable, falling back to a raw lzma stream" >&2
+			if command -v xz >/dev/null 2>&1; then
+				xz --format=lzma -9 -T1 -c "$OUT/vmlinux.bin" > "$OUT/vmlinux.lz.raw"
+			fi
+		fi
 	fi
 fi
 
