@@ -120,6 +120,11 @@ say() {
 	log "$*"
 }
 
+# 非致命告警：只记录，不影响退出码
+warn() {
+	log "WARN: $*"
+}
+
 err() {
 	echo "bgw-netmode: $*" >&2
 	log "ERROR: $*"
@@ -265,12 +270,28 @@ apply_network() {
 		log "uci: 新建 device 段 network.brlan (name=br-lan)"
 	fi
 
+	# sfp0 只在设备真的存在时才写进 ports：清空 /data 后 SFP 驱动还没起，
+	# 留一个不存在的端口会让 netifd 反复报 "port not found"（实机见过）。
+	# BGW_NETMODE_SFP=1|0 可强制覆盖（离线自测用；板上按真实 /sys 判断）
+	_an_sfp=""
+	case "${BGW_NETMODE_SFP:-}" in
+	1) _an_sfp="sfp0" ;;
+	0) : ;;
+	*)
+		if [ -e /sys/class/net/sfp0 ]; then
+			_an_sfp="sfp0"
+		else
+			log "注意：/sys/class/net/sfp0 不存在（SFP 未初始化），本次不把 sfp0 写进 br-lan"
+		fi
+		;;
+	esac
 	case "$MODE" in
-		1) _an_ports="eth1 eth2 eth3 eth4 sfp0" ;;
+		1) _an_ports="eth1 eth2 eth3 eth4 $_an_sfp" ;;
 		2) _an_ports="eth0 eth1 eth2 eth3 eth4" ;;
-		3) _an_ports="eth0 eth1 eth2 eth3 eth4 sfp0" ;;
+		3) _an_ports="eth0 eth1 eth2 eth3 eth4 $_an_sfp" ;;
 		*) err "内部错误：未知 MODE=$MODE"; return 1 ;;
 	esac
+	_an_ports=$(printf '%s' "$_an_ports" | sed 's/  */ /g; s/^ //; s/ $//')
 	cfg_set_list "network.$_an_brs" ports "$_an_ports" || return 1
 
 	# 2) lan 接口
@@ -460,14 +481,16 @@ reload_services() {
 		run_init dnsmasq stop || _rs_fail=1
 		run_init dnsmasq disable || _rs_fail=1
 		run_init network reload || _rs_fail=1
-		run_init firewall reload || _rs_fail=1
+		# firewall reload 在本板常返回 1（fw4 规则集未就绪时 reload 会报错），
+		# 但模式本身已经生效；只记日志，不把整体判失败（实机踩过 rc=7）。
+		run_init firewall reload || warn "firewall reload 返回非零（忽略，模式已生效）"
 	else
 		# 路由：先让 br-lan 恢复静态地址，再起 dnsmasq，最后刷 firewall
 		run_init network reload || _rs_fail=1
 		sleep 1 2>/dev/null || true
 		run_init dnsmasq enable || _rs_fail=1
 		run_init dnsmasq restart || _rs_fail=1
-		run_init firewall reload || _rs_fail=1
+		run_init firewall reload || warn "firewall reload 返回非零（忽略，模式已生效）"
 	fi
 	return "$_rs_fail"
 }
@@ -563,6 +586,29 @@ apply_mode() {
 		say "已提交 dhcp 配置"
 	else
 		log "dhcp 配置无需改动"
+	fi
+
+	# 3b) 和 S10bgw-wanmode / S19bgw-ae 的握手：sfp0 是 bcmepon 在 AE 路径里建出来的，
+	#     非 AE(gbe/pon) 下这个口根本不存在；而三种模式都需要 sfp0（模式 1/3 当 LAN、
+	#     模式 2 当 WAN）。所以把 /data/bgw-wan-mode 映射成对应的 AE 模式，
+	#     让既有那套（已实机验证过）去加载 bcmepon、建 eth5 并改名 sfp0：
+	#        模式 1 (eth0 WAN + sfp0 LAN) -> lan-ae10
+	#        模式 2 (sfp0 WAN)            -> wan-ae10
+	#        模式 3 (全口 LAN, AP)         -> lan-ae10
+	#     注意 S10 在 AE 分支里不会改 wan.device，所以 eth0/sfp0 的 WAN 归属仍由我们定。
+	case "$MODE" in
+	1|3) _an_wanmode="lan-ae10" ;;
+	2)   _an_wanmode="wan-ae10" ;;
+	*)   _an_wanmode="" ;;
+	esac
+	if [ -n "$_an_wanmode" ] && [ -d /data ]; then
+		_an_old=""
+		[ -f /data/bgw-wan-mode ] && _an_old=$(cat /data/bgw-wan-mode 2>/dev/null)
+		if [ "$_an_old" != "$_an_wanmode" ]; then
+			printf '%s\n' "$_an_wanmode" > /data/bgw-wan-mode 2>/dev/null \
+				&& log "uci: /data/bgw-wan-mode '$_an_old' -> '$_an_wanmode'（让 S19bgw-ae 拉起 sfp0）" \
+				|| warn "无法写 /data/bgw-wan-mode（sfp0 可能不存在）"
+		fi
 	fi
 
 	# 4) 记录当前模式 + 创建开机重放标记
