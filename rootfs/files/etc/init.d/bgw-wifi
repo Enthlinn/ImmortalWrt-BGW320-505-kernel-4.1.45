@@ -51,9 +51,11 @@ while [ $i -lt 45 ] && [ ! -e /sys/class/net/wl2/address ]; do sleep 1; i=$((i+1
 [ -e /sys/class/net/wl2/address ] || { echo "FATAL wl0/1/2 did not appear"; exit 1; }
 
 # per-unit nvram（每台板子的 PA/校准参数）。文件在 /data 才设，换板或缺文件都不报错。
+# 注意用 nvram 工具本体（/opt/wifi/bin/nvram），不是 wl —— wl 会把 "set" 当整数解析并报错。
+NVRAM=/opt/wifi/bin/nvram
 for n in 0 1 2; do
 	f=/data/nvram-unit$n.txt
-	[ -f "$f" ] && $WL nvram set nvram_path$n="$f"
+	[ -x "$NVRAM" ] && [ -f "$f" ] && $NVRAM set nvram_path$n="$f"
 done
 
 # WMM 必须在这里开：dhd 已 insmod、BSS 还没 up（hostapd 在 S99），此时 wl wme 才被接受。
