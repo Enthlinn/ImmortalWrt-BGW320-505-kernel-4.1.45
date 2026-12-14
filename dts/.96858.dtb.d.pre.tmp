@@ -1,5 +1,0 @@
-96858.o: /home/enthlinn/bgw-cfe/work/gh-repo/tree/dts/96858.dts \
- /home/enthlinn/bgw-cfe/work/gh-repo/tree/dts/bcm_b53_template.dtsi \
- arch/arm64/boot/dts/include/dt-bindings/interrupt-controller/arm-gic.h \
- arch/arm64/boot/dts/include/dt-bindings/interrupt-controller/irq.h \
- arch/arm64/boot/dts/include/dt-bindings/soc/bcm963xx_dt_bindings.h
