@@ -50,6 +50,25 @@ i=0
 while [ $i -lt 45 ] && [ ! -e /sys/class/net/wl2/address ]; do sleep 1; i=$((i+1)); done
 [ -e /sys/class/net/wl2/address ] || { echo "FATAL wl0/1/2 did not appear"; exit 1; }
 
+# per-unit nvram（每台板子的 PA/校准参数）。文件在 /data 才设，换板或缺文件都不报错。
+for n in 0 1 2; do
+	f=/data/nvram-unit$n.txt
+	[ -f "$f" ] && $WL nvram set nvram_path$n="$f"
+done
+
+# WMM 必须在这里开：dhd 已 insmod、BSS 还没 up（hostapd 在 S99），此时 wl wme 才被接受。
+# 关掉它就是 WiFi 掉速 20% 的直接原因（2026-12-14 实测 990→1178 Mbps）。
+for _w in wl0 wl1 wl2; do $WL -i $_w wme 1 2>/dev/null; done
+
+# AMPDU ATF：wl0 4000us，wl1/wl2 3000us（生产值；三路都用 4000 会更挤）
+$WL -i wl0 ampdu_atf_us 4000 2>/dev/null
+$WL -i wl1 ampdu_atf_us 3000 2>/dev/null
+$WL -i wl2 ampdu_atf_us 3000 2>/dev/null
+
+# 串口/日志卫生：控制台只留 KERN_ERR 以上；关 SysRq 防串口误触
+dmesg -n 2 2>/dev/null
+echo 0 > /proc/sys/kernel/sysrq 2>/dev/null
+
 # dongle 侧 MAC：A 路（nvram macaddr）实测固件不认，必须显式写一次；幂等
 for n in 0 1 2; do
 	mac=$(printf '%s:%02x' "$MAC_PREFIX" $((MAC_LAST + 2 + 4*n))); $WL -i wl$n cur_etheraddr $mac
@@ -60,6 +79,7 @@ ip link set wl2 up; $WL -i wl2 mpc 0
 ip link set wl0 up; $WL -i wl0 mpc 0
 echo "host macs: $(cat /sys/class/net/wl0/address) $(cat /sys/class/net/wl1/address) $(cat /sys/class/net/wl2/address)"
 echo "dongle macs: $($WL -i wl0 cur_etheraddr) / $($WL -i wl1 cur_etheraddr) / $($WL -i wl2 cur_etheraddr)"
+echo "wme: $($WL -i wl0 wme 2>/dev/null) $($WL -i wl1 wme 2>/dev/null) $($WL -i wl2 wme 2>/dev/null)  atf: $($WL -i wl0 ampdu_atf_us 2>/dev/null | awk '{print $1}') $($WL -i wl1 ampdu_atf_us 2>/dev/null | awk '{print $1}') $($WL -i wl2 ampdu_atf_us 2>/dev/null | awk '{print $1}')"
 echo "netdevs: $(ls /sys/class/net | tr '\n' ' ')"
 echo "vendor-wifi modules loaded: $(lsmod | grep -cE '^(hnd|wl|wlshim|emf|igs) ')  dhd: $(lsmod | grep -c '^dhd ')"
 echo "=== bgw-selfdhd done ==="
