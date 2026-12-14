@@ -32,7 +32,7 @@ jobs:
 
       - name: show toolchain
         run: |
-          ./.toolchain/gcc-5.5.0-nolibc/aarch64-linux/bin/aarch64-buildroot-linux-gnu-gcc --version | head -1
+          ./.toolchain/gcc-5.5.0-nolibc/aarch64-linux/bin/aarch64-buildroot-linux-gnu-gcc --version
           ls -l .toolchain/hostlibs/usr/lib/x86_64-linux-gnu/
 
       - name: build Image + dtbs

@@ -50,6 +50,17 @@ if [ ! -x gcc-5.5.0-nolibc/aarch64-linux/bin/aarch64-linux-gcc ]; then
 	tar xJf x86_64-gcc-5.5.0-nolibc-aarch64-linux.tar.xz
 fi
 
+# The kernel.org tarball only ships the "aarch64-linux-" prefix.  The SDK
+# build (and therefore every Makefile here) uses "aarch64-buildroot-linux-gnu-",
+# so add the aliases the local SDK toolchain has.
+BIN=$DEST/gcc-5.5.0-nolibc/aarch64-linux/bin
+if [ -x "$BIN/aarch64-linux-gcc" ]; then
+	for f in "$BIN"/aarch64-linux-*; do
+		n=$(basename "$f")
+		ln -sf "$n" "$BIN/aarch64-buildroot-linux-gnu-${n#aarch64-linux-}"
+	done
+fi
+
 echo "extract host libraries"
 for d in libisl15.deb libmpfr4.deb; do
 	rm -rf ".x-$d"
@@ -64,4 +75,4 @@ ls -l hostlibs/usr/lib/x86_64-linux-gnu/
 echo
 echo "toolchain : $DEST/gcc-5.5.0-nolibc"
 echo "host libs : $DEST/hostlibs"
-"$DEST/gcc-5.5.0-nolibc/aarch64-linux/bin/aarch64-buildroot-linux-gnu-gcc" --version | head -1 || true
+"$DEST/gcc-5.5.0-nolibc/aarch64-linux/bin/aarch64-buildroot-linux-gnu-gcc" --version
