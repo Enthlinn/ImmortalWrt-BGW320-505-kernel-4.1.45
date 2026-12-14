@@ -21,9 +21,9 @@ DEST=${1:-${TOOLCHAIN_ROOT:-$REPO/.toolchain}}
 TC_URL=https://cdn.kernel.org/pub/tools/crosstool/files/bin/x86_64/5.5.0/x86_64-gcc-5.5.0-nolibc-aarch64-linux.tar.xz
 TC_SHA256=1c7f11ca0ed902fd1ed4ee754a3291433043d6b0ff9c1a9509551cfa6d01c923
 ISL_URL=https://archive.debian.org/debian/pool/main/i/isl/libisl15_0.18-1_amd64.deb
-ISL_SHA256=ce56ffe40f0d722f4722b36263e7c74ae43e12fe846765e5323bf66ff41ade37
+ISL_SHA256=7f0a81e458df5e9648252bf3a76ffd57f366a0ddcab5290a9c3bb5bc0c79e513
 MPFR_URL=https://archive.debian.org/debian/pool/main/m/mpfr4/libmpfr4_3.1.5-1_amd64.deb
-MPFR_SHA256=09d8a57b9111469af30cc4ff7b41a4affb6c02d081c07cf8e6cd5a3c221a7b72
+MPFR_SHA256=95730a4709b898ffaf677f9b3ab6f6ebef5a96866589a8cf5f775448b3413a98
 
 fetch() { # url sha256 outfile
 	if [ -f "$3" ] && echo "$2  $3" | sha256sum -c --status -; then
