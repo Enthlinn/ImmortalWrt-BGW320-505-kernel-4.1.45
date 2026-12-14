@@ -69,7 +69,7 @@ export BRCM_BOARD=bcm963xx
 export BRCM_CHIP=6858
 export BRCM_RDP_PARAM1_SIZE=32   # profile 96858GWO: BRCM_RDP_PARAM1_SIZE=32
 export BCM_KF=y
-export DTS_DIR=$(dirname "$REPO")   # ../dts from kernel/, i.e. $REPO/dts
+export DTS_DIR=$REPO          # dts/Makefile appends /dts/...
 # SDK-root parts the BCM driver sources include: bcm_util (bcm_crc.c is
 # #included by board_image.c) and the rdp project interface headers.
 SDK_DIR=$REPO/kernel-include/sdk

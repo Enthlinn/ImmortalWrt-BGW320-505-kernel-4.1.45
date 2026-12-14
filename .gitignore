@@ -30,3 +30,4 @@ Module.symvers
 /kernel/scripts/kconfig/conf
 *.whl
 /kernel/rdp_flags.txt
+/kernel/include/dt-bindings/soc/bcm963xx_dt_bindings.h
