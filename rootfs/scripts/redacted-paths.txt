@@ -1,0 +1,13 @@
+# Paths whose content was redacted for publication (real device MAC addresses,
+# a developer SSH key, or lab-network addresses in comments).  They are listed
+# so `verify.sh --ignore-redaction` can compare an "exact" local build against
+# the sanitized manifest, and so the redaction set is reviewable.
+root/.ssh/authorized_keys
+etc/bgw/factory/kernel_nvram.setting
+etc/init.d/bgw-wifi
+etc/init.d/S22bgw-ipv6
+etc/init.d/S19bgw-ae
+etc/nftables.d/bgw-nat.nft
+etc/rc.local
+usr/lib/bgw/ae-tools/ae10-test.sh
+www/luci-static/resources/view/bgw-sfp/overview.js

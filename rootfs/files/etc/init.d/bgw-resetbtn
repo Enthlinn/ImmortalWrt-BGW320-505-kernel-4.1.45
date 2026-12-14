@@ -1,6 +1,15 @@
 #!/bin/sh /etc/rc.common
 # bgw-resetbtn -- physical reset-button FACTORY-RESET daemon (v2: act on threshold).
 #
+# 2026-12-15 语义变更：恢复出厂 = 清空整个 /data 分区（p14），不再只是删两槽
+# overlay upper。本守护进程本身不变（仍是 10 s 阈值 + 落意图文件 + 立即重启），
+# 真正执行放在下次启动 preinit 的 /lib/bgw-overlay.sh:bgw_ov_pending_reset ->
+# bgw_ov_wipe_data：umount p14 -> mkfs.ext4 -F -> 重挂 -> 重建
+# /data/system 与 /data/overlay/slot{1,2}/{upper,work}。因此 /data 上现有
+# 的一切（rdpa*.ko、bootfs/rootfs 备份镜像、日志、用户文件）都会随格式化丢失，
+# 这是新语义的预期行为；失败兜底/日志见 bgw-overlay.sh 头部与
+# /tmp/.bgw-reset-status。
+#
 # Behaviour (v2, user m06091 + m06100):
 #   * polls GPIO54 (active low) through a READ-ONLY /dev/mem mapping -- the vendor
 #     kernel has CONFIG_INPUT unset, so /etc/rc.button/reset never fires;
@@ -20,6 +29,8 @@
 # /dev/motopia and never writes /dev/mem.
 #
 # Log: /data/system/bgw-resetbtn.log (64 KiB + one .log.1), one fsync per line.
+# 注意：清空 /data 时这份日志也会一起被格式化掉；重置过程的权威日志是
+# /tmp/bgw-reset.log（本次开机）+ /data/system/bgw-overlay.log（新 /data）。
 #
 # START=96 keeps the old ordering (after network/wifi, before commit at S99).
 
@@ -37,4 +48,7 @@ start_service() {
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
+	# 语义提示（串口/kmsg 可见）：阈值 10000 ms；到点落 pending 并立即重启，
+	# 下次 preinit 清空 /data(p14)；短按不落 pending、不擦除。
+	echo "bgw-resetbtn: armed: long-press >= 10000ms => erase /data (p14) on next boot; short press does not erase" > /dev/kmsg 2>/dev/null
 }

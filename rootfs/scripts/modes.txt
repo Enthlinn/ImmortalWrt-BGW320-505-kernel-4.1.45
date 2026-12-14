@@ -92,6 +92,7 @@ etc/init.d/bgw-eth0lan 0755
 etc/init.d/bgw-firewall 0755
 etc/init.d/bgw-hb2 0755
 etc/init.d/bgw-modules 0755
+etc/init.d/bgw-netmode 0755
 etc/init.d/bgw-noanonmount 0755
 etc/init.d/bgw-resetbtn 0755
 etc/init.d/bgw-resetprobe 0755
@@ -919,6 +920,7 @@ usr/sbin/bgw-bootmark 0755
 usr/sbin/bgw-brguard.sh 0755
 usr/sbin/bgw-eth0-lan 0755
 usr/sbin/bgw-hb2 0755
+usr/sbin/bgw-netmode 0755
 usr/sbin/bgw-ntpd 0755
 usr/sbin/bgw-resetbtn 0755
 usr/sbin/bgw-resetprobe 0755

@@ -44,12 +44,86 @@
 #   /data and /tmp/.bgw-p14 are NOT mounted there; /dev/mmcblk0p* nodes exist.
 # - do_stage2 does not check platform_do_upgrade's return value: any abort
 #   must be an explicit "exit N" (N>0), which kills stage2 before the reboot.
+#
+# 2026-12-15 audit + pre-write md5 gate (reset/upgrade task):
+#   - 标准 /sbin/sysupgrade 流程在本板可用：validate_firmware_image 会调
+#     platform_check_image，stage1 的 stage2 会调 platform_pre_upgrade，
+#     切 RAM root 后 do_stage2 调 platform_do_upgrade + platform_copy_config。
+#   - 新增可选「写入前参考 md5」闸门（见下方 bgw_expected_md5）：
+#     BGW_IMAGE_MD5 / /tmp/sysupgrade.md5 / <image>.md5 任一提供即强制匹配；
+#     不提供时仅做结构校验 + 写后回读 md5（原始 squashfs 无内嵌校验和）。
+#     注意：BGW_IMAGE_MD5 经 SSH 环境传给 stage1 的 validate_firmware_image，
+#     stage2 由 ubus/upgraded 另起进程，环境变量不保证继承——要让「写入前
+#     拒写」在 -F 绕过 stage1 时也生效，请用 sidecar 文件 /tmp/sysupgrade.md5
+#     或 /tmp/sysupgrade.img.md5（两阶段都能读到）。
+#   - 大小校验始终强制：magic hsqs + 恰好 201326592 B + 4K 对齐 +
+#     squashfs 超级块 block_size/compression；W1 里再断言一次（防 -F 绕过）。
+#   - 这些改动不影响既有 W1/W2/W3 写序与 A/B 回退语义（V4/V5 真机已验证）。
 
 # lowercase hex of <count> bytes at <skip> of <file> (busybox has no od; this
 # reads hexdump -C and stops before the ASCII column).
 bgw_hexbytes() { # <file> <skip> <count>
 	dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null | hexdump -C | awk '
 		{ for (i = 2; i <= NF; i++) { if ($i ~ /\|/) break; printf "%s", $i } }' | tr 'A-F' 'a-f'
+}
+
+# ---- optional pre-write md5 reference gate --------------------------------
+# 原始 squashfs 镜像本身没有内嵌校验和，期望 md5 只能由外部给。来源优先级：
+#   1) 环境变量 BGW_IMAGE_MD5（32 位十六进制；CI/操作者 export 后跑 sysupgrade；
+#      stage1 的 validate_firmware_image 能读到；stage2 经 ubus/upgraded 另起
+#      进程不保证继承，所以它只保证校验阶段拒绝，不保证 -F 下写入前）
+#   2) /tmp/sysupgrade.md5 首行第一个字段（sysupgrade 会把镜像拷到
+#      /tmp/sysupgrade.img；stage1 与 stage2 都能读到，-F 下也在 W0b 拦；
+#      **推荐用这个**）
+#   3) <镜像路径>.md5 首行第一个字段（镜像留在 /tmp 时有效，如 /tmp/x.img.md5）
+# 注意 sidecar 是对「当前要刷的镜像」的期望值：换镜像时记得同步更新/删除，
+# 否则会按旧 md5 拒绝新镜像（fail-closed，只拒写、不动旧槽）。
+# 提供了参考 md5：不匹配/格式错就在任何写盘之前拒绝（fail-closed，旧槽不动、
+# 不写 mdata）；没提供：记录日志，仍保留结构校验 + 写后回读 md5。
+# 大小校验（恰好 201326592 B）独立于 md5，始终强制执行。
+bgw_md5_valid_hex() {
+	[ "${#1}" -eq 32 ] || return 1
+	case "$1" in
+	*[!0-9a-f]*) return 1 ;;
+	esac
+	return 0
+}
+
+# 输出期望 md5（小写 32 hex）；未提供参考时输出空；来源格式错返回 1。
+bgw_expected_md5() { # <image>
+	local img="$1" f hex
+	if [ -n "${BGW_IMAGE_MD5:-}" ]; then
+		hex=$(printf '%s' "$BGW_IMAGE_MD5" | tr 'A-F' 'a-f')
+		bgw_md5_valid_hex "$hex" || { echo "bgw-sysupgrade: BGW_IMAGE_MD5 malformed (want 32 hex)" >&2; return 1; }
+		printf '%s\n' "$hex"
+		return 0
+	fi
+	for f in /tmp/sysupgrade.md5 "$img.md5"; do
+		[ -f "$f" ] || continue
+		hex=$(awk 'NR==1{print $1}' "$f" 2>/dev/null | tr 'A-F' 'a-f')
+		bgw_md5_valid_hex "$hex" || { echo "bgw-sysupgrade: $f malformed (first field is not 32 hex)" >&2; return 1; }
+		printf '%s\n' "$hex"
+		return 0
+	done
+	return 0
+}
+
+# 0 = 匹配/未提供参考；1 = 不匹配/格式错/读不了镜像。调用前/写盘前均检查。
+bgw_check_expected_md5() { # <image>
+	local img="$1" want got
+	want=$(bgw_expected_md5 "$img") || return 1
+	if [ -z "$want" ]; then
+		bgw_log "md5: no reference supplied (structural checks + post-write readback only)"
+		return 0
+	fi
+	got=$(bgw_md5_of_file "$img")
+	if [ "$got" != "$want" ]; then
+		echo "bgw-sysupgrade: $img: md5 mismatch (want $want got ${got:-<read failed>}); refusing to write" >&2
+		bgw_log "md5: image mismatch (want $want got ${got:-<read failed>}); refusing to write"
+		return 1
+	fi
+	bgw_log "md5: image verified against reference before write: $got"
+	return 0
 }
 
 platform_check_image() {
@@ -80,6 +154,8 @@ platform_check_image() {
 	0100|0200|0300|0400|0500|0600) : ;;
 	*) echo "$file: bad squashfs compression bytes '$comp'" >&2; return 1 ;;
 	esac
+	# 可选参考 md5：提供则在 stage1 就拒掉下载损坏/拿错镜像（sysupgrade -T 也会走这里）
+	bgw_check_expected_md5 "$file" || return 1
 	return 0
 }
 
@@ -215,6 +291,16 @@ platform_do_upgrade() {
 	/dev/mmcblk0p3:/dev/mmcblk0p4:/dev/mmcblk0p5) : ;;
 	*) bgw_log "W0: inconsistent slot env (rootfs=$ROOTFS_TARGET mdata=$MDATA_PRIMARY/$MDATA_SHADOW); refusing to touch mdata"; exit 1 ;;
 	esac
+
+	# W0b: 写入前再走一次可选参考 md5。sidecar（/tmp/sysupgrade.md5 或
+	# <image>.md5）在两阶段都生效，所以 -F 绕过 stage1 时这里仍会拒写；
+	# 只给了 BGW_IMAGE_MD5 环境变量时，stage2 可能读不到（见文件头说明），
+	# 但仍由 W1 的 magic/大小/对齐断言与写后回读 md5 兜底。
+	bgw_check_expected_md5 "$image" || {
+		bgw_log "md5 gate failed before W1; aborting: no dd, no mdata write, old slot stays"
+		echo "sysupgrade-abort: image md5 mismatch" >&2
+		exit 1
+	}
 
 	# W1: rootfs ----------------------------------------------------------
 	imgsize=$(wc -c < "$image")

@@ -1,0 +1,37 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/bgw-netmode —— 开机按 /data/bgw-netmode 重放网络模式
+#
+# 只在标记文件 /data/bgw-netmode.auto 存在时才动作（默认/未切换过的设备没有这个
+# 标记，不会每次开机都改配置）；标记由 `bgw-netmode 1|2|3` 在 apply 成功后创建，
+# 删除它即可关闭开机重放。
+#
+# START=19：位置很关键 —— 在 S10bgw-wanmode / S19bgw-ae 之后、S19dnsmasq /
+# S19firewall / S20network 之前。这样即使 S10bgw-wanmode 的默认清理逻辑把
+# br-lan 里的 sfp0 或 wan.device 改掉了，记录的网络模式也会在 netifd 与 dnsmasq
+# 启动之前被重新写回（差异比较在 CLI 内完成：一致则不写 uci、不 commit）。
+#
+# 正常开机路径不 reload 服务（网络/防火墙还没起）；若脚本被手动在系统起来后执行，
+# CLI 会检测到 netifd 已运行并自行重载 network/dnsmasq/firewall。
+START=19
+STOP=10
+
+start() {
+	[ -x /usr/sbin/bgw-netmode ] || {
+		logger -t bgw-netmode "boot: /usr/sbin/bgw-netmode 不存在，跳过开机重放" 2>/dev/null
+		return 0
+	}
+	# CLI 的 boot 子命令负责：检查 auto 标记 → 读 /data/bgw-netmode → 只提交有差异
+	# 的 uci → 写 /data/system/bgw-netmode.log。失败不阻塞开机（SSH 优先）。
+	/usr/sbin/bgw-netmode boot
+	_rc=$?
+	[ "$_rc" -eq 0 ] || logger -t bgw-netmode "boot: 开机重放返回 rc=$_rc（详见 /data/system/bgw-netmode.log）" 2>/dev/null
+	return 0
+}
+
+boot() {
+	start
+}
+
+stop() {
+	return 0
+}

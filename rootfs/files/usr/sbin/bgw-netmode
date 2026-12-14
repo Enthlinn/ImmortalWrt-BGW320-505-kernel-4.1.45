@@ -1,0 +1,683 @@
+#!/bin/sh
+# bgw-netmode —— BGW320-505 网络模式向导 CLI（三种模式幂等切换）
+#
+# 用法:
+#   bgw-netmode 1|2|3      应用模式：备份 → uci 写入/提交 → 记录模式 → 重载服务
+#   bgw-netmode status     打印当前模式与关键 uci 值（key=value，供人看/供 rpcd 解析）
+#   bgw-netmode boot       开机钩子内部用：仅当标记 /data/bgw-netmode.auto 存在时
+#                          把 /data/bgw-netmode 记录的模式重新应用一次（差异才提交）
+#   bgw-netmode -h|--help  显示本帮助
+#
+# 三种模式（与 /etc/config/network、/etc/config/dhcp 的对应关系）:
+#   1 路由模式（默认）
+#       WAN = eth0（proto dhcp；wan6 = dhcpv6，同 eth0）
+#       br-lan ports = eth1 eth2 eth3 eth4 sfp0
+#       lan = static 192.168.1.254/24（+ ip6addr fd00:1::1/64, ip6assign 64）
+#       dnsmasq 启用（dhcp.lan.ignore=0，服务 enable + restart）
+#   2 路由模式（SFP 上联）
+#       WAN = sfp0（proto dhcp；wan6 = dhcpv6，同 sfp0）
+#       br-lan ports = eth0 eth1 eth2 eth3 eth4
+#       lan = static 192.168.1.254/24（同模式 1）
+#       dnsmasq 启用
+#   3 AP 模式
+#       无 WAN：wan / wan6 置 proto none + auto 0 并删掉 device 等参数
+#              （选 proto none 而不是删段：保留 firewall zone 的 wan/wan6 引用，
+#               开机脚本 S10bgw-wanmode 也不会去重建/臆造 wan 段）
+#       br-lan ports = eth0 eth1 eth2 eth3 eth4 sfp0
+#       lan = proto dhcp（DHCP 客户端；删掉静态 ipaddr/netmask/ip6addr/ip6assign）
+#       dnsmasq 停用：/etc/config/dhcp 只改 dhcp.lan.ignore=1（遵守“只允许改
+#              lan 段 ignore”的约束），服务层用 /etc/init.d/dnsmasq stop + disable
+#
+# 幂等：所有 uci 写入先比较当前值，相同则跳过；br-lan 端口列表按固定顺序重建，
+#       所以重复执行同一模式得到完全相同的配置；boot 重放只在检测到漂移时才 commit。
+# 备份：每次 apply 前把 /etc/config/network、/etc/config/dhcp 复制到
+#       /data/system/netmode-backup-<时间戳>/（备份失败则中止，不动配置）。
+# 记录：当前模式写入 /data/bgw-netmode（内容就是 1/2/3）。
+# 开机：apply 成功后创建标记 /data/bgw-netmode.auto 并 enable /etc/init.d/bgw-netmode；
+#       开机 S19（S10bgw-wanmode/S19bgw-ae 之后、S19dnsmasq/S20network 之前）调用
+#       `bgw-netmode boot` 重放记录模式，避免被别的开机脚本改回默认值。
+#       删掉该标记文件即可关闭开机重放（默认设备不创建标记，不会每次开机改配置）。
+# 日志：/data/system/bgw-netmode.log + logger -t bgw-netmode。
+#
+# 退出码:
+#   0 成功
+#   1 其它错误（如找不到 uci）
+#   2 用法错误 / 模式非法（只接受 1、2、3）
+#   3 备份失败（配置未被改动）
+#   4 uci 写入失败
+#   5 uci commit 失败
+#   6 模式文件 / 开机标记写入失败
+#   7 服务重载失败（配置已提交、模式文件已写入，需人工检查服务）
+#
+# 可测试性：路径可用环境变量覆盖（仅离线自测用；板上保持默认）：
+#   BGW_NETMODE_CONF_DIR (/etc/config)  BGW_NETMODE_DATA_DIR (/data)
+#   BGW_NETMODE_INIT_DIR (/etc/init.d)
+set -u
+
+CONF_DIR="${BGW_NETMODE_CONF_DIR:-/etc/config}"
+DATA_DIR="${BGW_NETMODE_DATA_DIR:-/data}"
+INIT_DIR="${BGW_NETMODE_INIT_DIR:-/etc/init.d}"
+CONF_DIR="${CONF_DIR%/}"
+DATA_DIR="${DATA_DIR%/}"
+INIT_DIR="${INIT_DIR%/}"
+
+NET_CFG="$CONF_DIR/network"
+DHCP_CFG="$CONF_DIR/dhcp"
+MODE_FILE="$DATA_DIR/bgw-netmode"
+AUTO_MARK="$DATA_DIR/bgw-netmode.auto"
+LOG_DIR="$DATA_DIR/system"
+LOG_FILE="$LOG_DIR/bgw-netmode.log"
+BACKUP_BASE="$LOG_DIR"
+
+# 模式 1/2 的固定 LAN 静态参数（与镜像默认 /etc/config/network 一致）
+LAN_IP="192.168.1.254"
+LAN_MASK="255.255.255.0"
+LAN_IP6="fd00:1::1/64"
+LAN_IP6ASSIGN="64"
+
+# --- 运行期状态（避免使用非 POSIX 的 local，统一加前缀防止互相覆盖） ---
+MODE=""
+NET_CHANGED=0
+DHCP_CHANGED=0
+BACKUP_DIR=""
+
+usage() {
+	cat <<'EOF'
+用法:
+  bgw-netmode 1|2|3      应用网络模式（幂等）
+  bgw-netmode status     打印当前模式与关键 uci 值
+  bgw-netmode boot       开机钩子：按 /data/bgw-netmode 重放（仅当 auto 标记存在）
+  bgw-netmode -h         显示本帮助
+
+模式:
+  1  路由模式（默认）：WAN=eth0(dhcp)，br-lan=eth1 eth2 eth3 eth4 sfp0，
+     lan=static 192.168.1.254/24，dnsmasq 启用
+  2  路由模式（SFP 上联）：WAN=sfp0(dhcp)，br-lan=eth0 eth1 eth2 eth3 eth4，
+     lan=static 192.168.1.254/24，dnsmasq 启用
+  3  AP 模式：无 WAN（wan/wan6 proto none），br-lan=eth0 eth1 eth2 eth3 eth4 sfp0，
+     lan=dhcp（DHCP 客户端），dnsmasq 停用（dhcp.lan.ignore=1 + 停服务）
+
+退出码: 0 成功 / 2 用法或模式非法 / 3 备份失败 / 4 uci 写失败 /
+        5 commit 失败 / 6 模式文件写失败 / 7 服务重载失败 / 1 其它错误
+EOF
+}
+
+# ------------------------------ 日志 ------------------------------
+
+log() {
+	_lg_msg="$*"
+	_lg_ts=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '-')
+	mkdir -p "$LOG_DIR" 2>/dev/null
+	printf '%s %s\n' "$_lg_ts" "$_lg_msg" >> "$LOG_FILE" 2>/dev/null
+	if command -v logger >/dev/null 2>&1; then
+		logger -t bgw-netmode "$_lg_msg" 2>/dev/null
+	fi
+	return 0
+}
+
+say() {
+	echo "$*"
+	log "$*"
+}
+
+err() {
+	echo "bgw-netmode: $*" >&2
+	log "ERROR: $*"
+}
+
+die() {
+	_die_code="$1"
+	shift
+	err "$*"
+	exit "$_die_code"
+}
+
+need_uci() {
+	command -v uci >/dev/null 2>&1 || die 1 "找不到 uci 命令（PATH=$PATH）"
+}
+
+# ------------------------------ uci 封装 ------------------------------
+
+# 离线自测时用 -c 指向临时配置目录；板上 /etc/config 是默认值，直接调用 uci。
+uc() {
+	if [ "$CONF_DIR" = /etc/config ]; then
+		uci "$@"
+	else
+		uci -c "$CONF_DIR" "$@"
+	fi
+}
+
+# 读 option（不存在/空都返回空串）
+uget() {
+	uc -q get "$1" 2>/dev/null
+}
+
+# 默认配置目录下 uci show 的 sed 提取 br-lan device 段名；找不到返回 1
+brsec() {
+	_br_s=$(uc -q show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.name='br-lan'\$/\1/p" | head -1)
+	if [ -n "$_br_s" ]; then
+		printf '%s' "$_br_s"
+		return 0
+	fi
+	if uc -q get 'network.@device[0]' >/dev/null 2>&1; then
+		printf '%s' '@device[0]'
+		return 0
+	fi
+	return 1
+}
+
+# 确保命名 interface 段存在（只有缺失时才创建）
+ensure_iface() {
+	_eif_sec="$1"
+	if ! uc -q get "network.$_eif_sec" >/dev/null 2>&1; then
+		uc -q set "network.$_eif_sec=interface" || {
+			err "uci set network.$_eif_sec=interface 失败"
+			return 1
+		}
+		NET_CHANGED=1
+		log "uci: 新建 interface $_eif_sec"
+	fi
+	return 0
+}
+
+# 仅在值不同时写 single option；$3=net|dhcp 决定变更标记写到哪边
+cfg_set() {
+	_cs_key="$1"
+	_cs_val="$2"
+	_cs_which="$3"
+	_cs_cur=$(uget "$_cs_key")
+	if [ "$_cs_cur" = "$_cs_val" ]; then
+		return 0
+	fi
+	if ! uc -q set "$_cs_key=$_cs_val"; then
+		err "uci set ${_cs_key}=${_cs_val} 失败"
+		return 1
+	fi
+	_cs_short=$(printf '%s' "$_cs_key" | sed 's/^[^.]*\.//')
+	log "uci: $_cs_short=$_cs_val"
+	if [ "$_cs_which" = net ]; then
+		NET_CHANGED=1
+	else
+		DHCP_CHANGED=1
+	fi
+	return 0
+}
+
+# 仅在 option 存在时删除；不存在视为成功
+cfg_del() {
+	_cd_key="$1"
+	_cd_which="$2"
+	_cd_cur=$(uget "$_cd_key")
+	if [ -z "$_cd_cur" ]; then
+		return 0
+	fi
+	if ! uc -q delete "$_cd_key"; then
+		err "uci delete $_cd_key 失败"
+		return 1
+	fi
+	_cd_short=$(printf '%s' "$_cd_key" | sed 's/^[^.]*\.//')
+	log "uci: delete $_cd_short"
+	if [ "$_cd_which" = net ]; then
+		NET_CHANGED=1
+	else
+		DHCP_CHANGED=1
+	fi
+	return 0
+}
+
+# 设置列表型 option（顺序固定、幂等）：当前串联值与期望一致则跳过；
+# 否则删掉整个列表再按期望顺序 add_list。
+cfg_set_list() {
+	_sl_sec="$1"
+	_sl_opt="$2"
+	_sl_want="$3"
+	_sl_cur=$(uc -q get "$_sl_sec.$_sl_opt" 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//')
+	if [ "$_sl_cur" = "$_sl_want" ]; then
+		return 0
+	fi
+	uc -q delete "$_sl_sec.$_sl_opt" 2>/dev/null
+	for _sl_p in $_sl_want; do
+		if ! uc -q add_list "$_sl_sec.$_sl_opt=$_sl_p"; then
+			err "uci add_list $_sl_sec.$_sl_opt=$_sl_p 失败"
+			return 1
+		fi
+	done
+	NET_CHANGED=1
+	_sl_short=$(printf '%s' "$_sl_sec.$_sl_opt" | sed 's/^[^.]*\.//')
+	log "uci: $_sl_short=$_sl_want"
+	return 0
+}
+
+# ------------------------------ network / dhcp 写入 ------------------------------
+
+# 按 $MODE 计算并写入 network 配置；返回 0 成功，1 uci 写失败
+apply_network() {
+	# 1) br-lan device 段与端口
+	_an_brs=$(brsec 2>/dev/null)
+	if [ -z "$_an_brs" ]; then
+		# 极端兜底：配置里没有 br-lan device 段时建一个命名段
+		_an_brs=brlan
+		if ! uc -q set network.brlan=device || ! uc -q set network.brlan.name=br-lan; then
+			err "创建 br-lan device 段失败"
+			return 1
+		fi
+		NET_CHANGED=1
+		log "uci: 新建 device 段 network.brlan (name=br-lan)"
+	fi
+
+	case "$MODE" in
+		1) _an_ports="eth1 eth2 eth3 eth4 sfp0" ;;
+		2) _an_ports="eth0 eth1 eth2 eth3 eth4" ;;
+		3) _an_ports="eth0 eth1 eth2 eth3 eth4 sfp0" ;;
+		*) err "内部错误：未知 MODE=$MODE"; return 1 ;;
+	esac
+	cfg_set_list "network.$_an_brs" ports "$_an_ports" || return 1
+
+	# 2) lan 接口
+	ensure_iface lan || return 1
+	cfg_set network.lan.device br-lan net || return 1
+	if [ "$MODE" = 3 ]; then
+		# AP：lan 做 DHCP 客户端，清掉所有静态地址参数
+		cfg_set network.lan.proto dhcp net || return 1
+		for _an_k in ipaddr netmask ip6addr ip6assign gateway; do
+			cfg_del "network.lan.$_an_k" net || return 1
+		done
+	else
+		# 路由：恢复固定管理地址 + ULA
+		cfg_set network.lan.proto static net || return 1
+		cfg_set network.lan.ipaddr "$LAN_IP" net || return 1
+		cfg_set network.lan.netmask "$LAN_MASK" net || return 1
+		cfg_set network.lan.ip6addr "$LAN_IP6" net || return 1
+		cfg_set network.lan.ip6assign "$LAN_IP6ASSIGN" net || return 1
+	fi
+
+	# 3) wan / wan6
+	ensure_iface wan || return 1
+	ensure_iface wan6 || return 1
+	if [ "$MODE" = 3 ]; then
+		# 无 WAN：proto none + auto 0，删掉 device 与所有协议参数
+		for _an_if in wan wan6; do
+			cfg_set "network.$_an_if.proto" none net || return 1
+			cfg_set "network.$_an_if.auto" 0 net || return 1
+			for _an_k in device ipaddr netmask gateway ip6addr ip6prefix \
+			             reqaddress reqprefix norelease sendclientid; do
+				cfg_del "network.$_an_if.$_an_k" net || return 1
+			done
+		done
+	else
+		if [ "$MODE" = 1 ]; then
+			_an_wdev=eth0
+		else
+			_an_wdev=sfp0
+		fi
+		# wan：dhcp 客户端
+		cfg_set network.wan.proto dhcp net || return 1
+		cfg_set network.wan.device "$_an_wdev" net || return 1
+		for _an_k in auto ipaddr netmask gateway ip6addr; do
+			cfg_del "network.wan.$_an_k" net || return 1
+		done
+		# wan6：dhcpv6 客户端（参数与镜像默认一致）
+		cfg_set network.wan6.proto dhcpv6 net || return 1
+		cfg_set network.wan6.device "$_an_wdev" net || return 1
+		cfg_set network.wan6.reqaddress try net || return 1
+		cfg_set network.wan6.reqprefix auto net || return 1
+		cfg_set network.wan6.norelease 1 net || return 1
+		cfg_set network.wan6.sendclientid auto net || return 1
+		for _an_k in auto ipaddr netmask gateway ip6addr ip6prefix; do
+			cfg_del "network.wan6.$_an_k" net || return 1
+		done
+	fi
+	return 0
+}
+
+# 按 $MODE 改 dhcp 配置：按约束只动 dhcp.lan.ignore
+apply_dhcp() {
+	if ! uc -q get dhcp.lan >/dev/null 2>&1; then
+		log "WARN: $DHCP_CFG 缺少 dhcp.lan 段，按约束不新建/不改动 dhcp 配置"
+		return 0
+	fi
+	if [ "$MODE" = 3 ]; then
+		cfg_set dhcp.lan.ignore 1 dhcp || return 1
+	else
+		cfg_set dhcp.lan.ignore 0 dhcp || return 1
+	fi
+	return 0
+}
+
+# ------------------------------ 备份 / 状态文件 ------------------------------
+
+backup() {
+	_bk_ts=$(date '+%Y%m%d-%H%M%S' 2>/dev/null || echo 0)
+	_bk_dir="$BACKUP_BASE/netmode-backup-$_bk_ts"
+	if [ -e "$_bk_dir" ]; then
+		_bk_dir="$_bk_dir-$$"
+	fi
+	mkdir -p "$_bk_dir" 2>/dev/null || {
+		err "无法创建备份目录 $_bk_dir（/data 未挂载或只读？）"
+		return 1
+	}
+	if [ ! -f "$NET_CFG" ]; then
+		err "找不到 $NET_CFG，无法备份"
+		return 1
+	fi
+	if [ ! -f "$DHCP_CFG" ]; then
+		err "找不到 $DHCP_CFG，无法备份"
+		return 1
+	fi
+	cp -p "$NET_CFG" "$_bk_dir/network" 2>/dev/null || {
+		err "备份 $NET_CFG 失败"
+		return 1
+	}
+	cp -p "$DHCP_CFG" "$_bk_dir/dhcp" 2>/dev/null || {
+		err "备份 $DHCP_CFG 失败"
+		return 1
+	}
+	sync 2>/dev/null || true
+	BACKUP_DIR="$_bk_dir"
+	say "已备份 network/dhcp 到 $_bk_dir"
+	return 0
+}
+
+# 原子写模式文件（内容就是 1/2/3 + 换行）
+write_mode_file() {
+	_wm_tmp="$MODE_FILE.tmp.$$"
+	if ! printf '%s\n' "$1" > "$_wm_tmp" 2>/dev/null; then
+		rm -f "$_wm_tmp" 2>/dev/null
+		return 1
+	fi
+	if ! mv -f "$_wm_tmp" "$MODE_FILE" 2>/dev/null; then
+		rm -f "$_wm_tmp" 2>/dev/null
+		return 1
+	fi
+	sync 2>/dev/null || true
+	return 0
+}
+
+# 当前记录的模式（文件不存在或不合法返回空串）
+read_recorded() {
+	[ -f "$MODE_FILE" ] || return 0
+	_rr_m=$(tr -d ' \t\r\n' < "$MODE_FILE" 2>/dev/null)
+	case "$_rr_m" in
+		1|2|3) printf '%s' "$_rr_m" ;;
+	esac
+	return 0
+}
+
+# 从实际 uci 配置推断模式（用于记录缺失/被手改时展示）
+detect_mode() {
+	_dm_lp=$(uget network.lan.proto)
+	_dm_wp=$(uget network.wan.proto)
+	_dm_wd=$(uget network.wan.device)
+	_dm_brs=$(brsec 2>/dev/null || true)
+	[ -n "${_dm_brs:-}" ] || _dm_brs='@device[0]'
+	_dm_ps=$(uget "network.$_dm_brs.ports" | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//')
+	_dm_sfp=0
+	case " $_dm_ps " in
+		*" sfp0 "*) _dm_sfp=1 ;;
+	esac
+	# AP：lan 是 DHCP 客户端，或 wan 被显式置 none
+	if [ "$_dm_lp" = dhcp ] || [ "$_dm_wp" = none ]; then
+		echo 3
+		return 0
+	fi
+	# 模式 2：WAN 是 sfp0，且 sfp0 不在 br-lan
+	if [ "$_dm_wd" = sfp0 ] && [ "$_dm_sfp" = 0 ]; then
+		echo 2
+		return 0
+	fi
+	echo 1
+	return 0
+}
+
+# ------------------------------ 服务重载 ------------------------------
+
+# 运行 /etc/init.d/<svc> <args...>，输出写入日志；返回其退出码
+run_init() {
+	_ri_svc="$1"
+	shift
+	if [ ! -x "$INIT_DIR/$_ri_svc" ]; then
+		err "找不到可执行脚本 $INIT_DIR/$_ri_svc，无法执行: $*"
+		return 1
+	fi
+	_ri_out=$("$INIT_DIR/$_ri_svc" "$@" 2>&1)
+	_ri_rc=$?
+	if [ -n "$_ri_out" ]; then
+		log "  $_ri_svc $*: $_ri_out"
+	fi
+	if [ "$_ri_rc" -eq 0 ]; then
+		log "服务: $_ri_svc $* -> rc=0"
+	else
+		err "服务: $_ri_svc $* -> rc=$_ri_rc"
+	fi
+	return "$_ri_rc"
+}
+
+# 按模式重启/重载 network、dnsmasq、firewall；任一步失败返回 1（其余步骤仍尽量执行）
+reload_services() {
+	_rs_fail=0
+	if [ "$MODE" = 3 ]; then
+		# AP：先停 dnsmasq（释放 LAN 上的 DHCP），再重载 network / firewall
+		run_init dnsmasq stop || _rs_fail=1
+		run_init dnsmasq disable || _rs_fail=1
+		run_init network reload || _rs_fail=1
+		run_init firewall reload || _rs_fail=1
+	else
+		# 路由：先让 br-lan 恢复静态地址，再起 dnsmasq，最后刷 firewall
+		run_init network reload || _rs_fail=1
+		sleep 1 2>/dev/null || true
+		run_init dnsmasq enable || _rs_fail=1
+		run_init dnsmasq restart || _rs_fail=1
+		run_init firewall reload || _rs_fail=1
+	fi
+	return "$_rs_fail"
+}
+
+# ------------------------------ 子命令 ------------------------------
+
+status_cmd() {
+	need_uci
+	_st_rec=$(read_recorded)
+	_st_det=$(detect_mode)
+	_st_mode="${_st_rec:-$_st_det}"
+	_st_wp=$(uget network.wan.proto)
+	_st_wd=$(uget network.wan.device)
+	_st_w6p=$(uget network.wan6.proto)
+	_st_wan=""
+	if [ "${_st_wp:-}" != none ] && [ -n "${_st_wd:-}" ]; then
+		_st_wan="$_st_wd"
+	fi
+	_st_brs=$(brsec 2>/dev/null || true)
+	[ -n "${_st_brs:-}" ] || _st_brs='@device[0]'
+	_st_ports=$(uget "network.$_st_brs.ports" | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//')
+	_st_lp=$(uget network.lan.proto)
+	_st_lip=$(uget network.lan.ipaddr)
+	_st_lnm=$(uget network.lan.netmask)
+	_st_l6=$(uget network.lan.ip6addr)
+	_st_l6a=$(uget network.lan.ip6assign)
+	_st_ign=$(uget dhcp.lan.ignore)
+	_st_dis=$(uget 'dhcp.@dnsmasq[0].disabled')
+	_st_dhcp=false
+	if [ "${_st_ign:-0}" != 1 ] && [ "${_st_dis:-0}" != 1 ]; then
+		_st_dhcp=true
+	fi
+	_st_auto=off
+	[ -f "$AUTO_MARK" ] && _st_auto=armed
+	echo "mode=$_st_mode"
+	echo "detected=$_st_det"
+	echo "recorded=${_st_rec:-none}"
+	echo "wan=$_st_wan"
+	echo "wan_proto=${_st_wp:-none}"
+	echo "wan6_proto=${_st_w6p:-none}"
+	echo "lan_ports=$_st_ports"
+	echo "lan_proto=${_st_lp:-static}"
+	echo "lan_ipaddr=${_st_lip:-}"
+	echo "lan_netmask=${_st_lnm:-}"
+	echo "lan_ip6addr=${_st_l6:-}"
+	echo "lan_ip6assign=${_st_l6a:-}"
+	echo "dhcp_ignore=${_st_ign:-0}"
+	echo "dhcp_server=$_st_dhcp"
+	echo "boot_auto=$_st_auto"
+	return 0
+}
+
+apply_mode() {
+	MODE="$1"
+	case "$MODE" in
+		1|2|3) ;;
+		*)
+			err "非法模式：$MODE（只接受 1 / 2 / 3）"
+			return 2
+			;;
+	esac
+	need_uci
+	say "bgw-netmode: 开始应用模式 $MODE"
+
+	# 1) 备份（失败则中止，不动配置）
+	mkdir -p "$LOG_DIR" 2>/dev/null || die 3 "无法创建 $LOG_DIR（/data 未挂载或只读？），已中止"
+	backup || die 3 "备份失败，已中止（配置未改动）"
+
+	# 2) uci 写入（幂等，只写有差异的项）
+	NET_CHANGED=0
+	DHCP_CHANGED=0
+	if ! apply_network; then
+		die 4 "network 配置写入失败（配置未 commit；备份在 $BACKUP_DIR）"
+	fi
+	if ! apply_dhcp; then
+		die 4 "dhcp 配置写入失败（配置未 commit；备份在 $BACKUP_DIR）"
+	fi
+
+	# 3) uci commit
+	if [ "$NET_CHANGED" = 1 ]; then
+		if ! uc -q commit network; then
+			die 5 "uci commit network 失败（备份在 $BACKUP_DIR）"
+		fi
+		say "已提交 network 配置"
+	else
+		log "network 配置已是模式 $MODE，无需写入"
+		say "network 配置无变化（已是模式 $MODE）"
+	fi
+	if [ "$DHCP_CHANGED" = 1 ]; then
+		if ! uc -q commit dhcp; then
+			die 5 "uci commit dhcp 失败（network 已提交；备份在 $BACKUP_DIR）"
+		fi
+		say "已提交 dhcp 配置"
+	else
+		log "dhcp 配置无需改动"
+	fi
+
+	# 4) 记录当前模式 + 创建开机重放标记
+	write_mode_file "$MODE" || die 6 "写模式文件 $MODE_FILE 失败"
+	: > "$AUTO_MARK" 2>/dev/null || die 6 "写开机标记 $AUTO_MARK 失败"
+	say "当前模式已记录到 $MODE_FILE（$MODE），开机重放标记 $AUTO_MARK 已就绪"
+
+	# 5) 让开机 init 生效（只建 /etc/rc.d 链接，不改 overlay 文件）
+	if [ -x "$INIT_DIR/bgw-netmode" ]; then
+		if ! "$INIT_DIR/bgw-netmode" enable >/dev/null 2>&1; then
+			log "WARN: $INIT_DIR/bgw-netmode enable 失败（开机重放可能不生效）"
+		fi
+	else
+		log "WARN: $INIT_DIR/bgw-netmode 不存在或不可执行（开机重放不可用）"
+	fi
+
+	# 6) 重载服务
+	if ! reload_services; then
+		die 7 "服务重载未全部成功（配置已提交、模式文件已写入；请检查 $LOG_FILE）"
+	fi
+	say "bgw-netmode: 模式 $MODE 应用完成"
+	return 0
+}
+
+boot_cmd() {
+	# 开机 S19 调用：仅当标记文件存在时重放记录模式；只提交有差异的 uci，
+	# 正常开机路径在 S20network 之前，不需要 reload；若 netifd 已在运行则补 reload。
+	if [ ! -f "$AUTO_MARK" ]; then
+		log "boot: 未发现 $AUTO_MARK，跳过开机重放（不改配置）"
+		return 0
+	fi
+	_bc_mode=$(read_recorded)
+	if [ -z "$_bc_mode" ]; then
+		err "boot: $MODE_FILE 缺失或内容非法（不是 1/2/3），跳过开机重放"
+		return 0
+	fi
+	need_uci
+	MODE="$_bc_mode"
+	NET_CHANGED=0
+	DHCP_CHANGED=0
+	if ! apply_network; then
+		err "boot: 重放模式 $_bc_mode 的 network 配置失败"
+		return 4
+	fi
+	if ! apply_dhcp; then
+		err "boot: 重放模式 $_bc_mode 的 dhcp 配置失败"
+		return 4
+	fi
+	_bc_chg=0
+	if [ "$NET_CHANGED" = 1 ]; then
+		if ! uc -q commit network; then
+			err "boot: uci commit network 失败"
+			return 5
+		fi
+		_bc_chg=1
+	fi
+	if [ "$DHCP_CHANGED" = 1 ]; then
+		if ! uc -q commit dhcp; then
+			err "boot: uci commit dhcp 失败"
+			return 5
+		fi
+		_bc_chg=1
+	fi
+	if [ "$_bc_chg" = 1 ]; then
+		say "boot: 按模式 $_bc_mode 重放完成（配置曾被其它开机脚本改动，已修正并提交）"
+	else
+		log "boot: 模式 $_bc_mode 配置与记录一致，无需改动"
+	fi
+	# 若 netifd 已在运行（例如系统起来后手动执行 boot），补一次服务重载
+	if command -v pidof >/dev/null 2>&1 && pidof netifd >/dev/null 2>&1; then
+		log "boot: 检测到 netifd 正在运行，重载服务"
+		if ! reload_services; then
+			err "boot: 服务重载未全部成功"
+			return 7
+		fi
+	fi
+	return 0
+}
+
+# ------------------------------ 入口 ------------------------------
+
+case "${1:-}" in
+	-h|--help|help)
+		usage
+		exit 0
+		;;
+	status)
+		if [ "$#" -ne 1 ]; then
+			err "status 不接受额外参数：$*"
+			usage >&2
+			exit 2
+		fi
+		status_cmd
+		exit $?
+		;;
+	boot|--boot)
+		boot_cmd
+		exit $?
+		;;
+	1|2|3)
+		if [ "$#" -ne 1 ]; then
+			err "多余的参数：$*"
+			usage >&2
+			exit 2
+		fi
+		apply_mode "$1"
+		exit $?
+		;;
+	"")
+		usage >&2
+		exit 2
+		;;
+	*)
+		err "非法模式：$1（只接受 1 / 2 / 3）"
+		usage >&2
+		exit 2
+		;;
+esac

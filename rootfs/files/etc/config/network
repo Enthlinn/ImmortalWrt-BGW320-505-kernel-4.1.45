@@ -1,18 +1,19 @@
-
 config interface 'loopback'
 	option device 'lo'
 	option proto 'static'
 	option ipaddr '127.0.0.1'
 	option netmask '255.0.0.0'
 
+# 默认 = 模式 1：eth0 做 WAN，其余（eth1-4 + sfp0）都在 br-lan。
+# 三种模式由 `bgw-netmode 1|2|3` 或 LuCI「网络模式向导」切换，见 /usr/sbin/bgw-netmode。
 config device
 	option name 'br-lan'
 	option type 'bridge'
-	list ports 'eth0'
 	list ports 'eth1'
 	list ports 'eth2'
 	list ports 'eth3'
 	list ports 'eth4'
+	list ports 'sfp0'
 
 config interface 'lan'
 	option device 'br-lan'
@@ -23,14 +24,13 @@ config interface 'lan'
 	option ip6assign '64'
 
 config interface 'wan'
-	option device 'sfp0'
+	option device 'eth0'
 	option proto 'dhcp'
 
 config interface 'wan6'
 	option proto 'dhcpv6'
-	option device 'sfp0'
+	option device 'eth0'
 	option reqaddress 'try'
 	option reqprefix 'auto'
 	option norelease '1'
 	option sendclientid 'auto'
-

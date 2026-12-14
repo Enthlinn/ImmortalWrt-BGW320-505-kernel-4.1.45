@@ -1,0 +1,13 @@
+{
+	"admin/network/bgw-netmode": {
+		"title": "网络模式向导",
+		"order": 55,
+		"action": {
+			"type": "view",
+			"path": "bgw-netmode/wizard"
+		},
+		"depends": {
+			"acl": [ "luci-app-bgw-netmode" ]
+		}
+	}
+}

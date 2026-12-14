@@ -1,0 +1,26 @@
+{
+	"luci-app-bgw-netmode": {
+		"description": "Grant access to the BGW320-505 network mode wizard (bgw.netmode ubus object + /usr/sbin/bgw-netmode)",
+		"read": {
+			"ubus": {
+				"bgw.netmode": [ "status", "apply" ]
+			},
+			"file": {
+				"/data/bgw-netmode": [ "read" ],
+				"/data/bgw-netmode.auto": [ "read" ],
+				"/data/system/bgw-netmode.log": [ "read" ],
+				"/usr/sbin/bgw-netmode": [ "exec" ],
+				"/usr/sbin/bgw-netmode *": [ "exec" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"bgw.netmode": [ "apply" ]
+			},
+			"file": {
+				"/data/bgw-netmode": [ "write" ],
+				"/data/bgw-netmode.auto": [ "write" ]
+			}
+		}
+	}
+}
