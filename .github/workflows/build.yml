@@ -134,6 +134,13 @@ jobs:
           make -j"$(nproc)" world
           ls -l bin/targets/armsr/armv8/
 
+      - name: check the two prebuilt module tarballs agree
+        run: |
+          a=$(sha256sum prebuilt/modules/4.1.45-extra.tar.gz | cut -d' ' -f1)
+          b=$(sha256sum rootfs/prebuilt/modules/4.1.45-extra.tar.gz | cut -d' ' -f1)
+          echo "top-level=$a"; echo "rootfs/=$b"
+          [ "$a" = "$b" ] || { echo "FATAL: the two module tarballs differ; CI assembles from rootfs/prebuilt, update both" >&2; exit 1; }
+
       - name: assemble slot image
         run: |
           base=$(ls immortalwrt/bin/targets/armsr/armv8/*rootfs.tar.gz | head -1)
