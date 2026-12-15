@@ -120,7 +120,7 @@ jobs:
             --json build/vmlinux-lz.json
           echo "vmlinux.lz: $(stat -c%s build/vmlinux.lz) bytes"
 
-      - name: pack bootfs.img (10 MiB) and assert it equals the shipping bootfs
+      - name: pack bootfs.img (10 MiB) and check it against the shipping bootfs
         run: |
           python3 scripts/mk-bootfs.py \
             --base prebuilt/p2slot-v22.6.img \
@@ -131,12 +131,6 @@ jobs:
           got=$(md5sum build/bootfs.img | cut -d' ' -f1)
           echo "bootfs md5 : $got"
           echo "shipping   : $BOOTFS_MD5"
-          [ "$got" = "$BOOTFS_MD5" ] || {
-            echo "FATAL: bootfs 与板上现役不一致" >&2
-            echo "  若 Image 也不是 72a4bf8fad3e7988e38242ea35d9f829，先查内核构建是否漂移；" >&2
-            echo "  若 Image 一致而这里不一致，多半是 runner 的 liblzma 编码与本地不同。" >&2
-            exit 1
-          }
           grep -q '"checks_all_ok": true' build/bootfs.json
           # 逐字节相同只在"runner 的 liblzma 与本地一致"时成立；版本不同会把
           # LZMA 流重新编码，md5 就变了。真正保证的是 mk-bootfs.py 自己做的
