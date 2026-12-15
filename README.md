@@ -27,7 +27,7 @@ artefacts.
 | `hostTools/` | host tools needed to package images (`cmplzma`, …) |
 | `prebuilt/modules/4.1.45-extra.tar.gz` | 181 modules for `/lib/modules/4.1.45/extra` |
 | `prebuilt/vendor-modules/` | untouched vendor 4.1.51 modules that must stay binary |
-| `prebuilt/p2slot-v22.6.img` | 10 MiB **bootfs** base (CFE + cferam + DTB + kernel slot) |
+| `prebuilt/p2slot-cfe33.img` | 10 MiB **bootfs** base (CFE 0033 + cferam + fallback DTB/kernel slot) |
 | `rootfs/` | device overlay, `scripts/build-image.sh`, `prebuilt/`, upstream anchor |
 | `scripts/` | `fetch-toolchain.sh`, `build-kernel.sh`, `mk-vmlinux-lz.py`, `mk-bootfs.py` |
 | `.github/workflows/build.yml` | CI: kernel / rootfs / bootfs / release jobs |
@@ -36,9 +36,9 @@ Three artefacts come out of a full build:
 
 | 产物 | 大小 | 去处 |
 |---|---|---|
-| `Image` (+ `vmlinux`) | ~8.7 MB | 打包进 bootfs |
-| `bootfs.img` | 10,485,760 B | eMMC `p2`（slot 1）或 `p6`（slot 2） |
-| `rootfs.img` | 201,326,592 B | eMMC `p3`（slot 1）或 `p7`（slot 2） |
+| `Image` (+ `vmlinux`) | ~8.7 MB | 打包进 bootfs（回退）并内嵌进 rootfs 的 OS 容器 |
+| `bootfs.img` | 10,485,760 B | eMMC `p2`（slot 1）或 `p6`（slot 2）：CFE 0033 + 回退内核/DTB |
+| `rootfs.img` | 201,326,592 B | eMMC `p3`（slot 1）或 `p7`（slot 2）：squashfs + 0x08000000 处内嵌内核+DTB |
 
 ---
 
@@ -82,13 +82,18 @@ BUILD_USER=you BUILD_HOST=yourhost scripts/build-kernel.sh Image
 ```bash
 cd rootfs
 BGW_BASE_SHA256=<那个 tarball 的 sha256> \
-  scripts/build-image.sh --base /path/to/immortalwrt-25.12-...-rootfs.tar.gz --out-dir out
+  scripts/build-image.sh --base /path/to/immortalwrt-25.12-...-rootfs.tar.gz --out-dir out \
+    --kernel-lz ../out/vmlinux.lz --dtb factory
 # 产物：out/install-rootfs-owrt2512-v22.6.img（正好 201,326,592 B）
 ```
 
 `build-image.sh` 做的事：解开 base tarball → 覆盖 `files/`（设备 overlay）→
 删 `deletions.txt` 里的路径 → 装入 `prebuilt/modules/4.1.45-extra.tar.gz` →
-按 `modes.txt` 设权限 → `mksquashfs`（xz, 128K）→ 补齐到 201,326,592 B。
+按 `modes.txt` 设权限 → `mksquashfs`（xz, 128K）→ 补齐到 201,326,592 B →
+（给了 `--kernel-lz` 时）在偏移 `0x08000000` 处写入内核+DTB 容器
+（`scripts/mk-os-container.py`，格式同 bootfs 条目链，条目 `vmlinux.lz` +
+`96858.dtb`）。CFE 0033 从 rootfs 分区这个偏移读内核/DTB，所以刷 rootfs 就
+连内核一起换；旧 rootfs 镜像（该偏移为 0）时 CFE 回退到 bootfs 里的副本。
 `BGW_PROFILE=exact` 时会额外比对 `EXPECTED_MD5`（本地逐字节复现用）；
 `BGW_EXPECT_MD5=""` 可跳过那一项。
 
@@ -104,15 +109,20 @@ scripts/mk-vmlinux-lz.py --kernel out/Image --out out/vmlinux.lz      # BRCM 20B
 scripts/mk-bootfs.py --kernel-lz out/vmlinux.lz --out out/bootfs.img # 替换 base 里的 vmlinux.lz
 ```
 
-`mk-bootfs.py` 以 `prebuilt/p2slot-v22.6.img` 为底，**只替换 `vmlinux.lz`**
-（需要时可用 `--dtb` 换 DTB），其余 12 个条目（`cferam.000`、`secmfg/secram`、
-`hashes.*` …）逐字节保留并重算校验，输出仍是 10 MiB 定长。
+`mk-bootfs.py` 以 `prebuilt/p2slot-cfe33.img`（CFE 0033 基线）为底，**只替换
+`vmlinux.lz`**（需要时可用 `--dtb` 换 DTB），其余条目（`cferam.000`、
+`secmfg/secram`、`hashes.*` …）逐字节保留并重算校验，输出仍是 10 MiB 定长。
+bootfs 里的 `vmlinux.lz`/`96858.dtb` 是旧 rootfs 镜像的回退副本。
 
-参考值（本仓库当前 HEAD 应能复现）：
+参考值（本仓库当前 HEAD + 本机 liblzma 应能复现；runner 的 liblzma 不同会
+重新编码 LZMA 流，md5 随之改变）：
 
 ```
-bootfs.img   a560d0758a5bb1e2c6fb7468a1f51cf8   10,485,760 B
+bootfs.img   0aa9c808d698c34f5e1e39fc9d067ef6   10,485,760 B
 ```
+
+`prebuilt/p2slot-cfe33.img` 自身 md5 `b0c94a58690193c9a73f9c2a2f2ec6be`
+（= `work/cfe-0033/out/p2slot-0033.img`，14 条目，cferam.000 = CFE 0033）。
 
 > `bootfs` 里带厂商 CFE 与 cferam 的字节，仅 BGW320-505 机主可用于给本机刷机。
 
@@ -148,15 +158,17 @@ bgw320-505-<ver>/
 板子的 flash 布局（eMMC，A/B 双槽）：
 
 ```
-p1  2 KB    nvram            p6  10 MB   bootfs2   ← slot2 的 CFE+kernel+DTB
-p2  10 MB   bootfs1          p7  192 MB  rootfs2   ← slot2 的 squashfs
+p1  2 KB    nvram            p6  10 MB   bootfs2   ← slot2 的 CFE 0033 + 回退内核/DTB
+p2  10 MB   bootfs1          p7  192 MB  rootfs2   ← slot2 的 squashfs + OS 容器
 p3  192 MB  rootfs1          p8/p9       mdata2（槽序号/committed）
 p4/p5       mdata1           p13 16 MB   gate（下次启动槽）
 p14 3.2 GB  /data（ext4）    p10/p11/p12 wifi/mfg/nvram2
 ```
 
-**内核和 CFE 都在 bootfs 里**（`p2`/`p6` 各一份），rootfs 是另一块分区——
-所以换内核=重打 bootfs，不是换 rootfs 里的某个文件。
+**CFE 在 bootfs 里**（`p2`/`p6` 各一份，CFE 0033）；**内核和 DTB 在 rootfs 里**
+（`p3`/`p7` 偏移 `0x08000000` 的 OS 容器，rootfs.img 自带），bootfs 里的
+`vmlinux.lz`/`96858.dtb` 只是旧 rootfs 的回退。所以刷 rootfs 就同时换了内核；
+sysupgrade、LuCI 上传、dd 三条路都一致。
 
 ### 方式 A：sysupgrade（推荐，槽位感知）
 
@@ -171,8 +183,8 @@ sysupgrade -n rootfs.img               # -n：不保留配置；写非活动槽 
 4 KiB 对齐 / squashfs 超级块（可选再比一个参考 md5），然后
 
 ```
-W1  dd rootfs → 非活动槽的 p3 或 p7，回读 md5
-W2  活动槽的 bootfs 克隆到目标槽（p2 ↔ p6）
+W1  dd rootfs → 非活动槽的 p3 或 p7，回读 md5（内核+DTB 随 rootfs 一起换）
+W2  活动槽的 bootfs 克隆到目标槽（p2 ↔ p6；CFE 不变）
 W3  mdata 目标槽 seq = max+1，committed=1
 ```
 
@@ -279,8 +291,12 @@ bgw-netmode 1           # 应用模式 1
 ```bash
 md5sum bootfs.img rootfs.img
 # 本地按本 README 构建（liblzma 5.4.x + mksquashfs 4.7.5）应得到：
-# a560d0758a5bb1e2c6fb7468a1f51cf8  bootfs.img   10,485,760 B
-# 26d69426c509c7868266e8dc8eb28895  rootfs.img  201,326,592 B
+# 0aa9c808d698c34f5e1e39fc9d067ef6  bootfs.img   10,485,760 B  (CFE 0033 基线)
+# 不带 --kernel-lz（squashfs-only，旧布局）：
+#   26d69426c509c7868266e8dc8eb28895  rootfs.img  201,326,592 B  (exact 配置)
+# 带 --kernel-lz（当前 CI 内核 ecd64247…，自编 base 43aa4c3a…，sanitized）：
+#   e63780258c8d7af4d408a9b61522e38d  rootfs.img  201,326,592 B  (含 OS 容器)
+# 自己构建时以 build-image.sh / mk-bootfs.py 打印的 md5 与 BUILD-INFO.txt 为准。
 ```
 
 内核在板上应显示（CI 构建的默认身份是 `#168`）：

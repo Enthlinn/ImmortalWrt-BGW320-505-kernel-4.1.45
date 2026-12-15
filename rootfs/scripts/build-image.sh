@@ -34,6 +34,7 @@
 # Usage:
 #   scripts/build-image.sh [--base FILE] [--out-dir DIR] [--profile PROFILE]
 #                          [--repro-overlay DIR] [--determinism]
+#                          [--kernel-lz FILE] [--dtb factory|FILE]
 #
 # Environment:
 #   BGW_BASE_TARBALL   base rootfs tarball (same as --base)
@@ -44,6 +45,14 @@
 #   BGW_PROFILE        auto|exact|sanitized
 #   BGW_REPRO_OVERLAY  overlay directory for the exact profile
 #   BGW_DETERMINISM    1 to verify byte-for-byte determinism
+#   BGW_KERNEL_LZ      vmlinux.lz (BRCM 20 B header + LZMA) to embed as the
+#                      kernel+dtb container at offset 0x08000000 of rootfs.img
+#                      (CFE 0033 loads the kernel from there; see
+#                      scripts/mk-os-container.py).  Same as --kernel-lz.
+#                      When empty (default) the image is the old squashfs-only
+#                      slot (CFE then falls back to the bootfs vmlinux.lz).
+#   BGW_DTB            96858.dtb source for that container (default: factory =
+#                      prebuilt/96858-bootfs.dtb)
 set -euo pipefail
 umask 022
 
@@ -64,6 +73,8 @@ OUT_DIR="${BGW_OUT_DIR:-${ROOT_DIR}/out}"
 PROFILE="${BGW_PROFILE:-auto}"
 REPRO_OVERLAY="${BGW_REPRO_OVERLAY:-}"
 DETERMINISM="${BGW_DETERMINISM:-0}"
+KERNEL_LZ="${BGW_KERNEL_LZ:-}"
+DTB_SRC="${BGW_DTB:-factory}"
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -72,7 +83,9 @@ while [ $# -gt 0 ]; do
 		--profile)        PROFILE="$2"; shift 2 ;;
 		--repro-overlay)  REPRO_OVERLAY="$2"; shift 2 ;;
 		--determinism)    DETERMINISM=1; shift ;;
-		-h|--help)        sed -n '2,52p' "$0"; exit 0 ;;
+		--kernel-lz)      KERNEL_LZ="$2"; shift 2 ;;
+		--dtb)            DTB_SRC="$2"; shift 2 ;;
+		-h|--help)        sed -n '2,68p' "$0"; exit 0 ;;
 		*) echo "unknown argument: $1" >&2; exit 2 ;;
 	esac
 done
@@ -103,6 +116,15 @@ fi
 for tool in tar gzip md5sum sha256sum mksquashfs truncate; do
 	command -v "$tool" >/dev/null 2>&1 || { echo "FATAL: missing tool: $tool" >&2; exit 1; }
 done
+STEPS=7
+if [ -n "$KERNEL_LZ" ]; then
+	STEPS=8
+	for tool in python3; do
+		command -v "$tool" >/dev/null 2>&1 || { echo "FATAL: missing tool: $tool" >&2; exit 1; }
+	done
+	[ -f "$KERNEL_LZ" ] || { echo "FATAL: --kernel-lz not found: $KERNEL_LZ" >&2; exit 1; }
+	[ -f "${ROOT_DIR}/../scripts/mk-os-container.py" ] || { echo "FATAL: missing scripts/mk-os-container.py" >&2; exit 1; }
+fi
 
 [ -f "$BASE_TARBALL" ] || {
 	echo "FATAL: base rootfs not found: $BASE_TARBALL" >&2
@@ -121,35 +143,35 @@ mkdir -p "$OUT_DIR"
 WORK="${OUT_DIR}/.rootfs"
 IMG="${OUT_DIR}/${IMAGE_NAME}"
 
-echo "== 1/7 unpack base rootfs ($(stat -c%s "$BASE_TARBALL") bytes)"
+echo "== 1/$STEPS unpack base rootfs ($(stat -c%s "$BASE_TARBALL") bytes)"
 rm -rf "$WORK" "$IMG"
 mkdir -p "$WORK"
 chmod 0755 "$WORK"
 tar -xzf "$BASE_TARBALL" -C "$WORK"
 
-echo "== 2/7 remove base paths the device does not keep"
+echo "== 2/$STEPS remove base paths the device does not keep"
 while IFS= read -r p; do
 	case "$p" in ''|'#'*) continue ;; esac
 	case "$p" in /*|*..*) echo "FATAL: unsafe deletion path: $p" >&2; exit 1 ;; esac
 	rm -rf -- "${WORK:?}/$p"
 done < "${ROOT_DIR}/scripts/deletions.txt"
 
-echo "== 3/7 overlay device files"
+echo "== 3/$STEPS overlay device files"
 cp -a "${ROOT_DIR}/files/." "$WORK/"
 
-echo "== 4/7 install prebuilt kernel modules"
+echo "== 4/$STEPS install prebuilt kernel modules"
 for t in "${ROOT_DIR}/prebuilt/modules/4.1.45-extra.tar.gz"; do
 	[ -f "$t" ] || { echo "FATAL: missing $t" >&2; exit 1; }
 	tar -xzf "$t" -C "$WORK"
 done
 
 if [ "$PROFILE" = exact ]; then
-	echo "== 4b/7 exact profile: restore operator-supplied original files"
+	echo "== 4b/$STEPS exact profile: restore operator-supplied original files"
 	[ -d "$REPRO_OVERLAY" ] || { echo "FATAL: --repro-overlay is not a directory" >&2; exit 1; }
 	cp -a "${REPRO_OVERLAY}/." "$WORK/"
 fi
 
-echo "== 4c/7 apply repository modes (git stores only 0644/0755 and no dir bits)"
+echo "== 4c/$STEPS apply repository modes (git stores only 0644/0755 and no dir bits)"
 while IFS= read -r line; do
 	case "$line" in ''|'#'*) continue ;; esac
 	set -- $line
@@ -181,10 +203,10 @@ check_md5 "lib/modules/4.1.45/extra/rdpa.ko"      "${BGW_EXPECT_RDPA_MD5:-5ad0f0
 # (exact) image carries the same bytes, so this pin holds in both profiles.
 check_md5 "lib/modules/4.1.45/extra/dhd17.ko"     a8b59d2dcc9f7b71bb824bd9fe50ba03
 
-echo "== 5/7 normalize mtimes (epoch 0)"
+echo "== 5/$STEPS normalize mtimes (epoch 0)"
 find "$WORK" -exec touch -h -d @0 {} +
 
-echo "== 6/7 mksquashfs (xz, 128K, all-root, no xattrs, mkfs-time 0)"
+echo "== 6/$STEPS mksquashfs (xz, 128K, all-root, no xattrs, mkfs-time 0)"
 MSQ_VER=$(mksquashfs -version 2>&1 | head -1)
 SQUASH_ARGS=(-comp xz -b 128K -noappend -all-root -no-xattrs -mkfs-time 0
              -quiet -no-progress -no-recovery)
@@ -197,9 +219,21 @@ if [ "$DETERMINISM" = 1 ]; then
 fi
 SQRAW=$(stat -c%s "$IMG")
 
-echo "== 7/7 pad to full p7/p3 slot size"
+echo "== 7/$STEPS pad to full p7/p3 slot size"
 truncate -s "$IMAGE_SIZE" "$IMG"
 [ "$(stat -c%s "$IMG")" = "$IMAGE_SIZE" ] || { echo "FATAL: image size mismatch" >&2; exit 1; }
+
+OS_JSON=""
+if [ -n "$KERNEL_LZ" ]; then
+	echo "== 8/$STEPS embed kernel+dtb OS container at 0x08000000 (CFE 0033)"
+	python3 "${ROOT_DIR}/../scripts/mk-os-container.py" \
+		--kernel-lz "$KERNEL_LZ" --dtb "$DTB_SRC" \
+		--out "${OUT_DIR}/os-container.bin" --embed "$IMG" \
+		--json "${OUT_DIR}/os-container.json"
+	[ "$(stat -c%s "$IMG")" = "$IMAGE_SIZE" ] || { echo "FATAL: image size mismatch after embed" >&2; exit 1; }
+	python3 "${ROOT_DIR}/../scripts/mk-os-container.py" --check "$IMG" >/dev/null
+	OS_JSON="${OUT_DIR}/os-container.json"
+fi
 
 IMD5=$(md5sum "$IMG" | cut -c1-32)
 ISHA=$(sha256sum "$IMG" | cut -d' ' -f1)
@@ -211,6 +245,9 @@ echo "   md5        $IMD5"
 echo "   sha256     $ISHA"
 echo "   mksquashfs $MSQ_VER"
 echo "   profile    $PROFILE"
+if [ -n "$OS_JSON" ]; then
+	echo "   os-kernel  $(sed -n 's/.*"container_md5": "\([^"]*\)".*/container md5 \1/p' "$OS_JSON")  (offset 0x08000000)"
+fi
 
 {
 	echo "image=$IMAGE_NAME"
@@ -223,6 +260,21 @@ echo "   profile    $PROFILE"
 	echo "base_tarball=$BASE_NAME"
 	echo "base_sha256=$BASE_SHA256"
 	echo "built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	if [ -n "$OS_JSON" ]; then
+		python3 - "$OS_JSON" <<'PYEOF'
+import json, sys
+r = json.load(open(sys.argv[1]))
+print("os_container_offset=%s" % r["offset"])
+print("os_container_size=%d" % r["container_size"])
+print("os_container_md5=%s" % r["container_md5"])
+print("os_kernel_lz_md5=%s" % r["kernel_lz_md5"])
+print("os_kernel_lz_size=%d" % r["kernel_lz_size"])
+print("os_dtb_md5=%s" % r["dtb_md5"])
+PYEOF
+	else
+		echo "os_container_offset="
+		echo "os_container_md5="
+	fi
 } > "${OUT_DIR}/BUILD-INFO.txt"
 
 if [ "$PROFILE" = exact ] && [ -n "${BGW_EXPECT_MD5+set}" ]; then
@@ -234,6 +286,18 @@ if [ "$PROFILE" = exact ] && [ -n "${BGW_EXPECT_MD5+set}" ]; then
 		exit 1
 	fi
 	echo "   md5 gate: BGW_EXPECT_MD5=${BGW_EXPECT_MD5:-<skipped>}"
+elif [ "$PROFILE" = exact ] && [ -n "$KERNEL_LZ" ]; then
+	# A kernel+dtb container is embedded at 0x08000000, so the md5 can never
+	# equal the old squashfs-only reference values; gate against
+	# BGW_EXPECT_MD5 instead when the operator pins one.
+	if [ -n "${BGW_EXPECT_MD5:-}" ]; then
+		[ "$IMD5" = "${BGW_EXPECT_MD5}" ] || {
+			echo "FATAL: md5 $IMD5 != BGW_EXPECT_MD5=$BGW_EXPECT_MD5" >&2; exit 1; }
+		echo "   md5 gate: BGW_EXPECT_MD5=$BGW_EXPECT_MD5 (with embedded OS container)"
+	else
+		echo "   NOTE: exact-profile md5 gate skipped (embedded OS container changes md5;" >&2
+		echo "         the squashfs tree itself is unchanged by the embed)" >&2
+	fi
 elif [ "$PROFILE" = exact ]; then
 	if [ "$IMD5" = "$EXPECTED_MD5" ]; then
 		echo "   EXACT MATCH: md5 identical to the reference scrubbed-prebuilt build"
@@ -245,7 +309,7 @@ elif [ "$PROFILE" = exact ]; then
 		exit 1
 	fi
 fi
-if [ "$PROFILE" = sanitized ] && [ "$IMD5" != "$EXPECTED_SANITIZED_MD5" ]; then
+if [ "$PROFILE" = sanitized ] && [ "$IMD5" != "$EXPECTED_SANITIZED_MD5" ] && [ -z "$KERNEL_LZ" ]; then
 	echo "   NOTE: sanitized md5 $IMD5 != reference $EXPECTED_SANITIZED_MD5" >&2
 	echo "         tree identity is still checked by scripts/verify.sh" >&2
 fi

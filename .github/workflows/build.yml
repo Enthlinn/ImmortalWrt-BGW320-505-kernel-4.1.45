@@ -3,7 +3,7 @@ name: build
 # 触发：
 #   push main        -> kernel（+ bootfs 断言）+ rootfs 不做（1-3 小时的活不跟 push 跑）
 #   push tag v*      -> kernel + rootfs-image + bootfs + release（自动发 GitHub Release）
-#   pull_request     -> kernel + bootfs（快速回归：bootfs 必须仍是 a560d075）
+#   pull_request     -> kernel + bootfs（快速回归：bootfs 结构/CRC/内核回读必须通过）
 #   workflow_dispatch-> 手动全流程（含 release job，但不打 tag 就不发布）
 on:
   push:
@@ -17,9 +17,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # 板上现役 bootfs（eMMC p2/p6）的 md5：bootfs job 的验收标准。
-  # 4.1.45 内核 + prebuilt/p2slot-v22.6.img + --dtb factory + la 0x80000 逐字节复现它。
-  BOOTFS_MD5: a560d0758a5bb1e2c6fb7468a1f51cf8
+  # bootfs job 的本地参考 md5：CFE 0033 基线 prebuilt/p2slot-cfe33.img +
+  # 4.1.45 内核 + --dtb factory。不同 runner 的 liblzma 会重新编码 LZMA 流，
+  # 所以 md5 不同只打印 NOTE；硬门是 mk-bootfs.py 的结构/CRC/内核回读断言。
+  BOOTFS_MD5: 0aa9c808d698c34f5e1e39fc9d067ef6
   # rootfs 槽镜像的固定大小（squashfs，p3/p7）
   ROOTFS_SIZE: "201326592"
 
@@ -77,17 +78,21 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Bootfs: 用 scripts/mk-vmlinux-lz.py + scripts/mk-bootfs.py 把 kernel job 的
-  # Image 打成 10 MiB 的 bootfs（p2/p6），**并与板上现役 a560d075 逐字节比对**。
+  # Image 打成 10 MiB 的 bootfs（p2/p6）。
   #
   # 流水线：
   #   out/Image --(BRCM 20B 头 + LZMA_ALONE, la=0x80000)--> vmlinux.lz
-  #   prebuilt/p2slot-v22.6.img + vmlinux.lz + 96858.dtb(factory) --> bootfs.img
+  #   prebuilt/p2slot-cfe33.img (CFE 0033) + vmlinux.lz + 96858.dtb(factory) --> bootfs.img
+  #
+  # 注意：CFE 0033 起，内核+DTB 的权威副本在 rootfs.img 的 0x08000000 容器里
+  # （rootfs-image job 嵌入）；bootfs 里的 vmlinux.lz/96858.dtb 只作旧 rootfs
+  # 镜像的回退。这里仍把它们打成当前内核，保证首次安装/回退两条路一致。
   #
   # 为什么用 --dtb factory 而不是 out/96858.dtb：
   #   out/96858.dtb 是本仓 dts/96858.dts 新编出来的（带 console=ttyS0/earlycon、
   #   多了 serial 节点），它和现役 bootfs 里的 dtb 不是同一份字节。现役 bootfs 里
   #   的 96858.dtb 是**同一棵设备树**用 4.1.45 树的 dtc 重新编码的 3969 B 版本，
-  #   为了逐字节复现 a560d075，脚本把那份 dtb 作为内嵌常量带着（--dtb factory）。
+  #   仓库把它作为 prebuilt/96858-bootfs.dtb 带着（--dtb factory 读它）。
   #   哪天 dts 侧的改动要进发布，把这里换成 `--dtb out/96858.dtb` 并把
   #   --expect-md5 只在本地对齐基线时用；CI 不断言 bootfs 的 md5（runner 的
   #   liblzma 版本不同会重新编码 LZMA 流），只断言结构/CRC/内核回读。
@@ -123,7 +128,7 @@ jobs:
       - name: pack bootfs.img (10 MiB) and check it against the shipping bootfs
         run: |
           python3 scripts/mk-bootfs.py \
-            --base prebuilt/p2slot-v22.6.img \
+            --base prebuilt/p2slot-cfe33.img \
             --kernel-lz build/vmlinux.lz \
             --dtb factory \
             --out build/bootfs.img \
@@ -136,10 +141,10 @@ jobs:
           # LZMA 流重新编码，md5 就变了。真正保证的是 mk-bootfs.py 自己做的
           # 那套检查：14 条目/CRC 全过 + 解压回来的内核与 out/Image 逐字节相同。
           if [ "$got" = "$BOOTFS_MD5" ]; then
-            echo "OK: bootfs 与板上现役 a560d075 逐字节相同"
+            echo "OK: bootfs 与本地参考 md5 逐字节相同（CFE 0033 基线）"
           else
-            echo "NOTE: bootfs md5 与现役不同（$got vs $BOOTFS_MD5）"
-            echo "      容器结构与内核回读已通过，发布包以本次 md5 为准。"
+            echo "NOTE: bootfs md5 与本地参考不同（$got vs $BOOTFS_MD5，多半是 runner 的 liblzma）"
+            echo "      容器结构、CRC 与内核回读已通过，发布包以本次 md5 为准。"
           fi
 
       - name: upload bootfs artifacts
@@ -156,7 +161,9 @@ jobs:
   # ---------------------------------------------------------------------------
   # Rootfs image: ImmortalWrt 25.12 (armsr/armv8) from source + the device
   # overlay in rootfs/ + the pinned 4.1.45 module set, assembled into the
-  # 201,326,592 byte squashfs slot image.
+  # 201,326,592 byte slot image, with the kernel+dtb OS container embedded at
+  # 0x08000000 (CFE 0033 reads the kernel from the rootfs partition there, so
+  # a rootfs flash -- sysupgrade / LuCI / dd -- carries the kernel too).
   #
   # This needs a 15-20 GB build tree and 1-3 hours, so it runs on manual
   # dispatch and on `v*` tags (the release job needs it), never on push/PR.
@@ -167,11 +174,18 @@ jobs:
   # be byte-identical to the release, only tree-equivalent.
   # ---------------------------------------------------------------------------
   rootfs-image:
+    needs: kernel
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
+
+      - name: download kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-4.1.45-bgw320-505
+          path: in-kernel
 
       - name: free disk space
         uses: jlumbroso/free-disk-space@main
@@ -233,7 +247,17 @@ jobs:
           echo "top-level=$a"; echo "rootfs/=$b"
           [ "$a" = "$b" ] || { echo "FATAL: the two module tarballs differ; CI assembles from rootfs/prebuilt, update both" >&2; exit 1; }
 
-      - name: assemble slot image
+      - name: pack vmlinux.lz for the rootfs OS container
+        run: |
+          mkdir -p build
+          python3 scripts/mk-vmlinux-lz.py \
+            --kernel in-kernel/out/Image \
+            --out build/vmlinux.lz \
+            --la 0x80000 \
+            --json build/vmlinux-lz.json
+          echo "vmlinux.lz: $(stat -c%s build/vmlinux.lz) bytes"
+
+      - name: assemble slot image (squashfs + kernel/dtb OS container)
         run: |
           base=$(ls immortalwrt/bin/targets/armsr/armv8/*rootfs.tar.gz | head -1)
           echo "base=$base"
@@ -241,14 +265,17 @@ jobs:
           echo "base sha256=$sha"
           cd rootfs
           BGW_BASE_SHA256="$sha" BGW_EXPECT_MD5="" BGW_PROFILE=sanitized \
-            ./scripts/build-image.sh --base "$GITHUB_WORKSPACE/$base" --out-dir "$GITHUB_WORKSPACE/out-rootfs"
+            ./scripts/build-image.sh --base "$GITHUB_WORKSPACE/$base" --out-dir "$GITHUB_WORKSPACE/out-rootfs" \
+              --kernel-lz "$GITHUB_WORKSPACE/build/vmlinux.lz" --dtb factory
 
-      - name: check rootfs size
+      - name: check rootfs size and embedded OS container
         run: |
           f=$(ls out-rootfs/*.img | head -1)
           echo "rootfs=$f size=$(stat -c%s "$f")"
           [ "$(stat -c%s "$f")" = "$ROOTFS_SIZE" ] || {
             echo "FATAL: rootfs 镜像不是 $ROOTFS_SIZE B" >&2; exit 1; }
+          python3 scripts/mk-os-container.py --check "$f"
+          grep -E '^os_(container|kernel)_' out-rootfs/BUILD-INFO.txt
 
       - name: upload rootfs image
         uses: actions/upload-artifact@v4
@@ -257,6 +284,8 @@ jobs:
           path: |
             out-rootfs/*.img
             out-rootfs/BUILD-INFO.txt
+            out-rootfs/os-container.bin
+            out-rootfs/os-container.json
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
@@ -349,6 +378,8 @@ jobs:
           bootfs_md5=$bootfs_md5
           rootfs_size=$(stat -c%s "stage/bgw320-505-$VER/rootfs.img")
           rootfs_md5=$rootfs_md5
+          os_container_offset=$(sed -n 's/^os_container_offset=//p' in-rootfs/BUILD-INFO.txt 2>/dev/null || true)
+          os_container_md5=$(sed -n 's/^os_container_md5=//p' in-rootfs/BUILD-INFO.txt 2>/dev/null || true)
           kernel_Image_md5=$kernel_md5
           kernel_vmlinux_lz_md5=$kernel_lz_md5
           EOF
@@ -368,8 +399,9 @@ jobs:
           #   rootfs 分区(p3/p7)，写后回读 md5，再清掉目标槽的 /data/overlay/slot<N>。
           #   切槽由 CFE 的 `emmcr 1|2` 完成（脚本最后会打印命令）。
           # 方式 B(sysupgrade)：board 的 sysupgrade 会把 rootfs 写到非活动槽，并把
-          #   **当前活动槽的 bootfs 克隆到目标槽** —— 也就是说内核不变；要连内核一起
-          #   换，请用方式 A，或先用方式 A 把 bootfs 写到目标槽再走 sysupgrade。
+          #   当前活动槽的 bootfs 克隆到目标槽。CFE 0033 起 rootfs.img 自带内核+DTB
+          #   （0x08000000 的 OS 容器），所以 rootfs 一换内核就跟着换；前提是板上
+          #   bootfs 已经是 CFE 0033 —— 板子还是旧 CFE 时先用方式 A 刷一次。
           #
           # 需要：ssh/scp 免密（密钥）到板子；镜像与本脚本在同一个包里。
           set -euo pipefail
@@ -426,13 +458,15 @@ jobs:
             ssh "$HOST" 'sysupgrade -n /tmp/sysupgrade.img'
           说明：sysupgrade 把 rootfs 写到目标槽，并把当前活动槽的 bootfs 克隆到目标槽，
                 做完会自增目标槽的 mdata seq 并重启，由 CFE 选新槽。
+                rootfs.img 自带内核+DTB（CFE 0033 从 0x08000000 读），所以内核/DTB
+                随 rootfs 一起更新；bootfs 只是克隆（CFE 不变）。
           EOM
             [ "$APPLY" = 1 ] || { echo "（dry-run，未执行；加 --apply 真刷）"; exit 0; }
             scp "$ROOTFS" "$HOST:/tmp/sysupgrade.img"
             ssh "$HOST" "echo $want_rootfs > /tmp/sysupgrade.md5"
             ssh "$HOST" 'sync; sysupgrade -n /tmp/sysupgrade.img'
             echo "已提交 sysupgrade，板子会重启并从槽 $tgt 引导。"
-            echo "注意：内核（bootfs）没换；要换内核请用 --method dd 或单独 dd bootfs.img。"
+            echo "注意：CFE 0033 起内核+DTB 随 rootfs.img 一起换；bootfs（CFE）本身没换。"
             exit 0
           fi
 
@@ -532,9 +566,14 @@ jobs:
           | \`bootfs.img\` | 10,485,760 B | eMMC **p2**(槽1) / **p6**(槽2) | \`$bootfs_md5\` |
           | \`rootfs.img\` | 201,326,592 B | eMMC **p3**(槽1) / **p7**(槽2) | \`$rootfs_md5\` |
 
-          \`bootfs.img\` 里是 CFE 引导用的 \`vmlinux.lz\`（BRCM 20 B 头 + LZMA_ALONE，
-          la=0x80000）、\`96858.dtb\`，以及厂商的 \`cferam.000\`/\`secram.000\`/... 条目
-          （这些字节来自出厂基线 \`prebuilt/p2slot-v22.6.img\`，**只对 BGW320-505 有意义**）。
+          \`bootfs.img\` 里是自编 **CFE 0033**（\`cferam.000\`，会先到 rootfs 分区
+          （p3/p7）偏移 0x08000000 读内核+DTB，再回退到 bootfs 里的副本）、回退用的
+          \`vmlinux.lz\`（BRCM 20 B 头 + LZMA_ALONE，la=0x80000）与 \`96858.dtb\`，以及
+          \`secram.000\`/\`secmfg.000\`/\`hashes.*\` 等固定条目（来自基线
+          \`prebuilt/p2slot-cfe33.img\`，**只对 BGW320-505 有意义**）。
+          \`rootfs.img\` 是 squashfs（~33 MB）+ 偏移 0x08000000 处内嵌的 **OS 容器**
+          （\`vmlinux.lz\` + \`96858.dtb\`，格式同 bootfs 条目链）——所以刷 rootfs 就
+          同时换了内核与 DTB。
           \`SHA256SUMS\` 覆盖包内所有文件，\`VERSION\` 记录版本/构建时间/三个 md5。
 
           ## 分区与槽位
