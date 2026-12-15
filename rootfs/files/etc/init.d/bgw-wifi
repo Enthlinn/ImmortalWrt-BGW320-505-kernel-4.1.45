@@ -48,6 +48,28 @@ echo "bgw-wifi: hw MAC base $HW_MAC"
 # 放在 insmod 之后只会改 wlcsm store，当次 boot 不生效（kmsg 显示 nv path:(null)，
 # 四链 RSSI 不均衡、吞吐掉 15–25%）。
 # 注意用 nvram 工具本体（/opt/wifi/bin/nvram），不是 wl —— wl 会把 "set" 当整数解析并报错。
+# 第一次启动（或 /data 里还没有）时，从固件自带的 per-model nvram 拆出
+# /data/nvram-unitN.txt：源文件 /etc/wlan/dhd/43684b0/nvram.txt 是出厂 rootfs
+# 里那份 20799 B 的 1:/2:/3: 三槽表（同型号通用；板级差异只在 mfg/MAC）。
+# 拆法与 work/wifi-chain/gen-nvram.py 完全一致（剥 "N:" 前缀、丢 macaddr=/devpath*、
+# 同名键留第一个），拆出来的三份 md5 与 12-11 从原厂 rootfs 手工拆的逐字节相同。
+NVSRC=/etc/wlan/dhd/43684b0/nvram.txt
+if [ -f "$NVSRC" ]; then
+	for n in 0 1 2; do
+		f=/data/nvram-unit$n.txt
+		[ -f "$f" ] && continue
+		awk -v p="$((n+1)):" '
+			index($0, p) == 1 {
+				line = substr($0, length(p) + 1)
+				if (line ~ /^(macaddr=|devpath)/) next
+				k = line; sub(/=.*/, "", k)
+				if (k in seen) next
+				seen[k] = 1; print line
+			}' "$NVSRC" > "$f" 2>/dev/null || true
+		[ -s "$f" ] || rm -f "$f"
+	done
+fi
+
 NVRAM=/opt/wifi/bin/nvram
 for n in 0 1 2; do
 	f=/data/nvram-unit$n.txt
