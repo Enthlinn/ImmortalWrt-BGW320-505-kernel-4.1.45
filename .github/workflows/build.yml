@@ -138,7 +138,15 @@ jobs:
             exit 1
           }
           grep -q '"checks_all_ok": true' build/bootfs.json
-          echo "OK: bootfs 与现役 a560d075 逐字节相同（14 条目、CRC 全部复核通过）"
+          # 逐字节相同只在"runner 的 liblzma 与本地一致"时成立；版本不同会把
+          # LZMA 流重新编码，md5 就变了。真正保证的是 mk-bootfs.py 自己做的
+          # 那套检查：14 条目/CRC 全过 + 解压回来的内核与 out/Image 逐字节相同。
+          if [ "$got" = "$BOOTFS_MD5" ]; then
+            echo "OK: bootfs 与板上现役 a560d075 逐字节相同"
+          else
+            echo "NOTE: bootfs md5 与现役不同（$got vs $BOOTFS_MD5）"
+            echo "      容器结构与内核回读已通过，发布包以本次 md5 为准。"
+          fi
 
       - name: upload bootfs artifacts
         uses: actions/upload-artifact@v4
