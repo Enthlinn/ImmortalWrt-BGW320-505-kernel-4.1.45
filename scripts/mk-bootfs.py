@@ -10,7 +10,7 @@
 #   scripts/mk-bootfs.py --kernel-lz out/vmlinux.lz --out out/bootfs.img
 #   scripts/mk-bootfs.py --kernel-lz out/vmlinux.lz --dtb factory \
 #       --out out/bootfs.img --json out/bootfs.json \
-#       --expect-md5 0aa9c808d698c34f5e1e39fc9d067ef6
+#       --expect-md5 f0b317aae35ed64a00f7356c0c7d91f4
 #
 # ---------------------------------------------------------------------------
 # bootfs 容器格式（BIG-endian；真值：CFE 的
@@ -31,7 +31,7 @@
 #   没有 init/final xor；等价于 zlib.crc32(data, init ^ 0xFFFFFFFF) ^ 0xFFFFFFFF，
 #   初值 0xFFFFFFFF。本脚本用 zlib 快路径实现，启动时自检一次。
 #
-# 基线镜像 prebuilt/p2slot-cfe33.img（10,485,760 B，md5 b0c94a58…）是
+# 基线镜像 prebuilt/p2slot-cfe33.img（10,485,760 B，md5 40b8cd5f…）是
 # CFE 0033 的 bootfs（work/cfe-0033/out/p2slot-0033.img）：cferam.000 是自编
 # CFE 0033（能从 rootfs 分区读内核/DTB），其余条目（secram.000 / secmfg.000 /
 # hashes.* / vmlinux.lz / 96858.dtb 等）与板上 p6 模板一致，**只对
@@ -39,7 +39,7 @@
 # vmlinux.lz（与 --dtb factory 时的 96858.dtb），其余条目一个字节都不动。
 #
 # 历史对照：v1.0.0/v1.0.1 用出厂基线 p2slot-v22.6.img 曾逐字节复现旧 bootfs（a560d075…）。
-# 现基线换成 CFE 0033 后 md5 变为本地参考值 0aa9c808…（取决于 runner 的 liblzma）。
+# 现基线换成 CFE 0033 后 md5 变为本地参考值 f0b317aa…（取决于 runner 的 liblzma）。
 # 结构：
 #   * Image（本仓 4.1.45 内核）经 scripts/mk-vmlinux-lz.py --la 0x80000 压出的
 #     vmlinux.lz 是确定的（3,046,663 B，md5 eaed3309…）；
@@ -74,11 +74,11 @@ DATA_ALIGN = 16
 END_BLOCK = 16
 
 # 基线 bootfs（出厂 v22.6）的 md5 / 大小
-BASE_MD5 = "b0c94a58690193c9a73f9c2a2f2ec6be"   # prebuilt/p2slot-cfe33.img (CFE 0033)
+BASE_MD5 = "40b8cd5f46d840a84000dd50d56b28e9"   # prebuilt/p2slot-cfe33.img (CFE 0033)
 BASE_SIZE = PART_SIZE
 
 # 现役 bootfs（板上 p2/p6）的 md5 —— CI/本地验收目标
-SHIPPING_MD5 = "0aa9c808d698c34f5e1e39fc9d067ef6"  # local reference: CFE 0033 base + current kernel (liblzma dependent)
+SHIPPING_MD5 = "f0b317aae35ed64a00f7356c0c7d91f4"  # local reference: CFE 0033 base + current kernel (liblzma dependent)
 
 # dtb 预算（CFE 的 fdt_prepare / fdt_open_into）：
 #   len + BLPARMS_LEN(1024) <= CFG_DTB_MAX_SIZE(0x10000)
@@ -359,7 +359,7 @@ def main():
                "  scripts/mk-vmlinux-lz.py --kernel out/Image --out out/vmlinux.lz --la 0x80000\n"
                "  scripts/mk-bootfs.py --kernel-lz out/vmlinux.lz --dtb factory \\\n"
                "      --out out/bootfs.img --json out/bootfs.json \\\n"
-               "      --expect-md5 0aa9c808d698c34f5e1e39fc9d067ef6\n\n"
+               "      --expect-md5 f0b317aae35ed64a00f7356c0c7d91f4\n\n"
                "退出码：0 全部检查通过；1 有检查失败（见 problems / JSON 报告）。")
     ap.add_argument("--kernel-lz", required=True, metavar="PATH",
                     help="scripts/mk-vmlinux-lz.py 产出的 vmlinux.lz（BRCM 20 B 头 + LZMA）")

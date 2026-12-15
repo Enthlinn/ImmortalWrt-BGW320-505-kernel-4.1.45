@@ -20,7 +20,7 @@ env:
   # bootfs job 的本地参考 md5：CFE 0033 基线 prebuilt/p2slot-cfe33.img +
   # 4.1.45 内核 + --dtb factory。不同 runner 的 liblzma 会重新编码 LZMA 流，
   # 所以 md5 不同只打印 NOTE；硬门是 mk-bootfs.py 的结构/CRC/内核回读断言。
-  BOOTFS_MD5: 0aa9c808d698c34f5e1e39fc9d067ef6
+  BOOTFS_MD5: f0b317aae35ed64a00f7356c0c7d91f4
   # rootfs 槽镜像的固定大小（squashfs，p3/p7）
   ROOTFS_SIZE: "201326592"
 

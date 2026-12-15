@@ -118,10 +118,10 @@ bootfs 里的 `vmlinux.lz`/`96858.dtb` 是旧 rootfs 镜像的回退副本。
 重新编码 LZMA 流，md5 随之改变）：
 
 ```
-bootfs.img   0aa9c808d698c34f5e1e39fc9d067ef6   10,485,760 B
+bootfs.img   f0b317aae35ed64a00f7356c0c7d91f4   10,485,760 B
 ```
 
-`prebuilt/p2slot-cfe33.img` 自身 md5 `b0c94a58690193c9a73f9c2a2f2ec6be`
+`prebuilt/p2slot-cfe33.img` 自身 md5 `40b8cd5f46d840a84000dd50d56b28e9`
 （= `work/cfe-0033/out/p2slot-0033.img`，14 条目，cferam.000 = CFE 0033）。
 
 > `bootfs` 里带厂商 CFE 与 cferam 的字节，仅 BGW320-505 机主可用于给本机刷机。
@@ -291,7 +291,7 @@ bgw-netmode 1           # 应用模式 1
 ```bash
 md5sum bootfs.img rootfs.img
 # 本地按本 README 构建（liblzma 5.4.x + mksquashfs 4.7.5）应得到：
-# 0aa9c808d698c34f5e1e39fc9d067ef6  bootfs.img   10,485,760 B  (CFE 0033 基线)
+# f0b317aae35ed64a00f7356c0c7d91f4  bootfs.img   10,485,760 B  (CFE 0033 基线)
 # 不带 --kernel-lz（squashfs-only，旧布局）：
 #   26d69426c509c7868266e8dc8eb28895  rootfs.img  201,326,592 B  (exact 配置)
 # 带 --kernel-lz（当前 CI 内核 ecd64247…，自编 base 43aa4c3a…，sanitized）：
