@@ -1,14 +1,27 @@
 name: build
 
+# 触发：
+#   push main        -> kernel（+ bootfs 断言）+ rootfs 不做（1-3 小时的活不跟 push 跑）
+#   push tag v*      -> kernel + rootfs-image + bootfs + release（自动发 GitHub Release）
+#   pull_request     -> kernel + bootfs（快速回归：bootfs 必须仍是 a560d075）
+#   workflow_dispatch-> 手动全流程（含 release job，但不打 tag 就不发布）
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  # 板上现役 bootfs（eMMC p2/p6）的 md5：bootfs job 的验收标准。
+  # 4.1.45 内核 + prebuilt/p2slot-v22.6.img + --dtb factory + la 0x80000 逐字节复现它。
+  BOOTFS_MD5: a560d0758a5bb1e2c6fb7468a1f51cf8
+  # rootfs 槽镜像的固定大小（squashfs，p3/p7）
+  ROOTFS_SIZE: "201326592"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -63,11 +76,88 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
+  # Bootfs: 用 scripts/mk-vmlinux-lz.py + scripts/mk-bootfs.py 把 kernel job 的
+  # Image 打成 10 MiB 的 bootfs（p2/p6），**并与板上现役 a560d075 逐字节比对**。
+  #
+  # 流水线：
+  #   out/Image --(BRCM 20B 头 + LZMA_ALONE, la=0x80000)--> vmlinux.lz
+  #   prebuilt/p2slot-v22.6.img + vmlinux.lz + 96858.dtb(factory) --> bootfs.img
+  #
+  # 为什么用 --dtb factory 而不是 out/96858.dtb：
+  #   out/96858.dtb 是本仓 dts/96858.dts 新编出来的（带 console=ttyS0/earlycon、
+  #   多了 serial 节点），它和现役 bootfs 里的 dtb 不是同一份字节。现役 bootfs 里
+  #   的 96858.dtb 是**同一棵设备树**用 4.1.45 树的 dtc 重新编码的 3969 B 版本，
+  #   为了逐字节复现 a560d075，脚本把那份 dtb 作为内嵌常量带着（--dtb factory）。
+  #   哪天 dts 侧的改动要进发布，把这里换成 `--dtb out/96858.dtb` 并把
+  #   --expect-md5 换成新的基线值即可（脚本会打印新的 md5）。
+  # ---------------------------------------------------------------------------
+  bootfs:
+    needs: kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: download kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-4.1.45-bgw320-505
+          path: .
+
+      - name: host tools (python3 only -- the packers are stdlib-only)
+        run: |
+          python3 --version
+          python3 -c "import lzma, zlib, struct, hashlib; print('stdlib ok')"
+
+      - name: pack vmlinux.lz (BRCM header + LZMA_ALONE, la=0x80000)
+        run: |
+          mkdir -p build
+          python3 scripts/mk-vmlinux-lz.py \
+            --kernel out/Image \
+            --out build/vmlinux.lz \
+            --la 0x80000 \
+            --json build/vmlinux-lz.json
+          echo "vmlinux.lz: $(stat -c%s build/vmlinux.lz) bytes"
+
+      - name: pack bootfs.img (10 MiB) and assert it equals the shipping bootfs
+        run: |
+          python3 scripts/mk-bootfs.py \
+            --base prebuilt/p2slot-v22.6.img \
+            --kernel-lz build/vmlinux.lz \
+            --dtb factory \
+            --out build/bootfs.img \
+            --json build/bootfs.json \
+            --expect-md5 "$BOOTFS_MD5"
+          got=$(md5sum build/bootfs.img | cut -d' ' -f1)
+          echo "bootfs md5 : $got"
+          echo "shipping   : $BOOTFS_MD5"
+          [ "$got" = "$BOOTFS_MD5" ] || {
+            echo "FATAL: bootfs 与板上现役不一致" >&2
+            echo "  若 Image 也不是 72a4bf8fad3e7988e38242ea35d9f829，先查内核构建是否漂移；" >&2
+            echo "  若 Image 一致而这里不一致，多半是 runner 的 liblzma 编码与本地不同。" >&2
+            exit 1
+          }
+          grep -q '"checks_all_ok": true' build/bootfs.json
+          echo "OK: bootfs 与现役 a560d075 逐字节相同（14 条目、CRC 全部复核通过）"
+
+      - name: upload bootfs artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootfs-10485760
+          path: |
+            build/bootfs.img
+            build/bootfs.json
+            build/vmlinux.lz
+            build/vmlinux-lz.json
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
   # Rootfs image: ImmortalWrt 25.12 (armsr/armv8) from source + the device
   # overlay in rootfs/ + the pinned 4.1.45 module set, assembled into the
   # 201,326,592 byte squashfs slot image.
   #
-  # This needs a 15-20 GB build tree and 1-3 hours, so it is manual-only.
+  # This needs a 15-20 GB build tree and 1-3 hours, so it runs on manual
+  # dispatch and on `v*` tags (the release job needs it), never on push/PR.
   # NOTE: the base rootfs sha256 gate in rootfs/scripts/build-image.sh pins the
   # *official* 25.12.2 release tarball; a self-built base is different, so the
   # gate is fed the sha256 computed in this run (BGW_BASE_SHA256) and the md5
@@ -75,7 +165,7 @@ jobs:
   # be byte-identical to the release, only tree-equivalent.
   # ---------------------------------------------------------------------------
   rootfs-image:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
@@ -151,6 +241,13 @@ jobs:
           BGW_BASE_SHA256="$sha" BGW_EXPECT_MD5="" BGW_PROFILE=sanitized \
             ./scripts/build-image.sh --base "$GITHUB_WORKSPACE/$base" --out-dir "$GITHUB_WORKSPACE/out-rootfs"
 
+      - name: check rootfs size
+        run: |
+          f=$(ls out-rootfs/*.img | head -1)
+          echo "rootfs=$f size=$(stat -c%s "$f")"
+          [ "$(stat -c%s "$f")" = "$ROOTFS_SIZE" ] || {
+            echo "FATAL: rootfs 镜像不是 $ROOTFS_SIZE B" >&2; exit 1; }
+
       - name: upload rootfs image
         uses: actions/upload-artifact@v4
         with:
@@ -159,3 +256,387 @@ jobs:
             out-rootfs/*.img
             out-rootfs/BUILD-INFO.txt
           if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Release: 把 bootfs + rootfs + 安装脚本打成一个用户解压就能刷的包：
+  #
+  #   bgw320-505-<ver>/
+  #     README.md  安装/回滚说明（CFE、A/B 槽、md5、sysupgrade 与 dd 两条路）
+  #     VERSION    版本 + 构建时间 + 三个 md5
+  #     bootfs.img 10 MiB   ---- eMMC p2(槽1) / p6(槽2)
+  #     rootfs.img 192 MiB  ---- eMMC p3(槽1) / p7(槽2)
+  #     SHA256SUMS
+  #     flash/install.sh  宿主侧推到板上并写非活动槽（--apply 才真写）
+  #     flash/rollback.sh 切槽回退 / 从备份恢复
+  #
+  # 触发：workflow_dispatch（只出 artifact）或 tag v*（同时发 GitHub Release）。
+  # ---------------------------------------------------------------------------
+  release:
+    needs: [kernel, rootfs-image, bootfs]
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: download bootfs artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: bootfs-10485760
+          path: in-bootfs
+
+      - name: download rootfs artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: rootfs-image-201326592
+          path: in-rootfs
+
+      - name: download kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-4.1.45-bgw320-505
+          path: in-kernel
+
+      - name: work out the version (never hard-code it)
+        id: ver
+        run: |
+          set -euo pipefail
+          if ver=$(git describe --tags --always 2>/dev/null) && [ -n "$ver" ]; then
+            :
+          else
+            ver="$(date -u +%Y%m%d)-$(git rev-parse --short=8 HEAD)"
+          fi
+          # 文件名安全：只留字母数字和 . _ -
+          ver=$(printf '%s' "$ver" | tr -c 'A-Za-z0-9._-' '-')
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$ver"
+
+      - name: assemble the flashable bundle
+        env:
+          VER: ${{ steps.ver.outputs.ver }}
+        run: |
+          set -euo pipefail
+          bootfs=$(ls in-bootfs/bootfs.img)
+          rootfs=$(ls in-rootfs/*.img | head -1)
+          mkdir -p "stage/bgw320-505-$VER/flash"
+
+          install -m 0644 "$bootfs" "stage/bgw320-505-$VER/bootfs.img"
+          install -m 0644 "$rootfs" "stage/bgw320-505-$VER/rootfs.img"
+
+          bootfs_md5=$(md5sum "stage/bgw320-505-$VER/bootfs.img" | cut -d' ' -f1)
+          rootfs_md5=$(md5sum "stage/bgw320-505-$VER/rootfs.img" | cut -d' ' -f1)
+          kernel_md5=$(md5sum in-kernel/out/Image 2>/dev/null | cut -d' ' -f1 || true)
+          kernel_lz_md5=$(python3 -c 'import json,sys;print(json.load(open("in-bootfs/bootfs.json"))["kernel_lz_md5"])')
+          built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          commit=$(git rev-parse HEAD)
+
+          echo "== 三个 md5 =="
+          printf 'bootfs %s\nrootfs %s\nkernel %s\n' "$bootfs_md5" "$rootfs_md5" "$kernel_md5"
+
+          # ---------- VERSION ----------
+          cat > "stage/bgw320-505-$VER/VERSION" <<EOF
+          version=$VER
+          built_utc=$built
+          commit=$commit
+          bootfs_size=$(stat -c%s "stage/bgw320-505-$VER/bootfs.img")
+          bootfs_md5=$bootfs_md5
+          rootfs_size=$(stat -c%s "stage/bgw320-505-$VER/rootfs.img")
+          rootfs_md5=$rootfs_md5
+          kernel_Image_md5=$kernel_md5
+          kernel_vmlinux_lz_md5=$kernel_lz_md5
+          EOF
+
+          # ---------- flash/install.sh ----------
+          cat > "stage/bgw320-505-$VER/flash/install.sh" <<'INSTALL'
+          #!/bin/bash
+          # install.sh -- 宿主侧把本包的 bootfs.img / rootfs.img 推到 BGW320-505，
+          #              写入**非活动槽**（A/B 双槽，绝不动正在运行的那一槽）。
+          #
+          #   ./flash/install.sh --host root@192.168.1.1                  # 只打印要执行的命令（缺省 dry-run）
+          #   ./flash/install.sh --host root@192.168.1.1 --apply          # 方式 A：dd 两个镜像（含内核）
+          #   ./flash/install.sh --host root@192.168.1.1 --apply --method sysupgrade
+          #                                                               # 方式 B：sysupgrade（只换 rootfs）
+          #
+          # 方式 A(dd)：bootfs.img -> 目标槽 bootfs 分区(p2/p6)，rootfs.img -> 目标槽
+          #   rootfs 分区(p3/p7)，写后回读 md5，再清掉目标槽的 /data/overlay/slot<N>。
+          #   切槽由 CFE 的 `emmcr 1|2` 完成（脚本最后会打印命令）。
+          # 方式 B(sysupgrade)：board 的 sysupgrade 会把 rootfs 写到非活动槽，并把
+          #   **当前活动槽的 bootfs 克隆到目标槽** —— 也就是说内核不变；要连内核一起
+          #   换，请用方式 A，或先用方式 A 把 bootfs 写到目标槽再走 sysupgrade。
+          #
+          # 需要：ssh/scp 免密（密钥）到板子；镜像与本脚本在同一个包里。
+          set -euo pipefail
+
+          HOST=""; APPLY=0; METHOD=dd
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              --host) HOST=${2:?--host 需要 root@ip}; shift 2 ;;
+              --apply) APPLY=1; shift ;;
+              --method) METHOD=${2:?--method dd|sysupgrade}; shift 2 ;;
+              -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+              *) echo "未知参数: $1" >&2; exit 2 ;;
+            esac
+          done
+          [ -n "$HOST" ] || { echo "用法: $0 --host root@<板子IP> [--apply] [--method dd|sysupgrade]" >&2; exit 2; }
+          case "$METHOD" in dd|sysupgrade) ;; *) echo "--method 只能是 dd 或 sysupgrade" >&2; exit 2 ;; esac
+
+          DIR=$(cd "$(dirname "$0")/.." && pwd)
+          BOOTFS=$DIR/bootfs.img
+          ROOTFS=$DIR/rootfs.img
+          VERSION_F=$DIR/VERSION
+          for f in "$BOOTFS" "$ROOTFS" "$VERSION_F"; do
+            [ -f "$f" ] || { echo "缺文件: $f" >&2; exit 1; }
+          done
+
+          # 期望 md5 取包内 VERSION（这是本包自己的镜像的 md5，不是现役发布版的）
+          want_bootfs=$(sed -n 's/^bootfs_md5=//p' "$VERSION_F")
+          want_rootfs=$(sed -n 's/^rootfs_md5=//p' "$VERSION_F")
+          echo "== 本地校验 =="
+          got_bootfs=$(md5sum "$BOOTFS" | cut -d' ' -f1)
+          got_rootfs=$(md5sum "$ROOTFS" | cut -d' ' -f1)
+          echo "  bootfs $got_bootfs (期望 $want_bootfs)"
+          echo "  rootfs $got_rootfs (期望 $want_rootfs)"
+          [ "$got_bootfs" = "$want_bootfs" ] || { echo "bootfs.img 与 VERSION 不符，包已损坏" >&2; exit 1; }
+          [ "$got_rootfs" = "$want_rootfs" ] || { echo "rootfs.img 与 VERSION 不符，包已损坏" >&2; exit 1; }
+          [ "$(stat -c%s "$BOOTFS")" = 10485760 ]   || { echo "bootfs.img 大小不是 10485760" >&2; exit 1; }
+          [ "$(stat -c%s "$ROOTFS")" = 201326592 ] || { echo "rootfs.img 大小不是 201326592" >&2; exit 1; }
+
+          # 当前槽：root=/dev/mmcblk0p3 -> 槽1，/dev/mmcblk0p7 -> 槽2
+          cmdline=$(ssh "$HOST" 'cat /proc/cmdline')
+          case "$cmdline" in
+            *root=/dev/mmcblk0p3*) cur=1; tgt=2; tgt_bootfs=/dev/mmcblk0p6; tgt_rootfs=/dev/mmcblk0p7 ;;
+            *root=/dev/mmcblk0p7*) cur=2; tgt=1; tgt_bootfs=/dev/mmcblk0p2; tgt_rootfs=/dev/mmcblk0p3 ;;
+            *) echo "无法从 /proc/cmdline 判断当前槽（root= 不是 p3/p7）:" >&2; echo "  $cmdline" >&2; exit 1 ;;
+          esac
+          echo "== 槽位 =="
+          echo "  当前运行槽 $cur；目标槽 $tgt（bootfs $tgt_bootfs / rootfs $tgt_rootfs）"
+
+          if [ "$METHOD" = sysupgrade ]; then
+            cat <<EOM
+          == 方式 B：sysupgrade ==
+            scp "$ROOTFS" "$HOST:/tmp/sysupgrade.img"
+            ssh "$HOST" 'echo $want_rootfs > /tmp/sysupgrade.md5'     # 写入前的 md5 闸门（推荐）
+            ssh "$HOST" 'sysupgrade -n /tmp/sysupgrade.img'
+          说明：sysupgrade 把 rootfs 写到目标槽，并把当前活动槽的 bootfs 克隆到目标槽，
+                做完会自增目标槽的 mdata seq 并重启，由 CFE 选新槽。
+          EOM
+            [ "$APPLY" = 1 ] || { echo "（dry-run，未执行；加 --apply 真刷）"; exit 0; }
+            scp "$ROOTFS" "$HOST:/tmp/sysupgrade.img"
+            ssh "$HOST" "echo $want_rootfs > /tmp/sysupgrade.md5"
+            ssh "$HOST" 'sync; sysupgrade -n /tmp/sysupgrade.img'
+            echo "已提交 sysupgrade，板子会重启并从槽 $tgt 引导。"
+            echo "注意：内核（bootfs）没换；要换内核请用 --method dd 或单独 dd bootfs.img。"
+            exit 0
+          fi
+
+          cat <<EOM
+          == 方式 A：写非活动槽（含内核）==
+            # 备份目标槽现状（用于回退），推到板子的 /data（p14，容量大）
+            ssh "$HOST" 'dd if=$tgt_bootfs bs=1M | md5sum; head -c 201326592 $tgt_rootfs | md5sum'
+            # 流式写入（不在板上占临时空间）
+            ssh "$HOST" 'dd of=$tgt_bootfs bs=1M conv=fsync' < "$BOOTFS"
+            ssh "$HOST" 'dd of=$tgt_rootfs bs=4M conv=fsync' < "$ROOTFS"
+            # 回读校验
+            ssh "$HOST" 'head -c 10485760 $tgt_bootfs | md5sum'
+            ssh "$HOST" 'head -c 201326592 $tgt_rootfs | md5sum'
+            # 目标槽的旧 overlay 必须清掉，否则会盖住新镜像
+            ssh "$HOST" 'rm -rf /data/overlay/slot$tgt'
+            # 切槽：进 CFE，执行 emmcr $tgt（或从串口菜单选 $tgt）
+          EOM
+          [ "$APPLY" = 1 ] || { echo "（dry-run，未执行；加 --apply 真刷）"; exit 0; }
+
+          echo "== 写入中 =="
+          ssh "$HOST" "dd of=$tgt_bootfs bs=1M conv=fsync" < "$BOOTFS"
+          ssh "$HOST" "dd of=$tgt_rootfs bs=4M conv=fsync" < "$ROOTFS"
+          ssh "$HOST" 'sync'
+          echo "== 回读校验 =="
+          rb=$(ssh "$HOST" "head -c 10485760 $tgt_bootfs | md5sum" | cut -d' ' -f1)
+          rr=$(ssh "$HOST" "head -c 201326592 $tgt_rootfs | md5sum" | cut -d' ' -f1)
+          echo "  bootfs 回读 $rb (期望 $want_bootfs)"
+          echo "  rootfs 回读 $rr (期望 $want_rootfs)"
+          if [ "$rb" != "$want_bootfs" ] || [ "$rr" != "$want_rootfs" ]; then
+            echo "FATAL: 回读 md5 不符 —— 目标槽内容已损坏，**不要切槽**；当前槽未被触碰，仍在跑。" >&2
+            exit 1
+          fi
+          ssh "$HOST" "rm -rf /data/overlay/slot$tgt"
+          cat <<EOM
+          == 写好了，切槽 ==
+            1) 串口进 CFE：重启后在提示符按任意键
+            2) 执行：  emmcr $tgt
+            3) 启动后确认：cat /proc/cmdline 应为 root=/dev/mmcblk0p$([ "$tgt" = 1 ] && echo 3 || echo 7)
+            回退：CFE 里 emmcr $cur（回到现在的槽），或 ./flash/rollback.sh --host $HOST --to $cur
+          EOM
+          INSTALL
+
+          # ---------- flash/rollback.sh ----------
+          cat > "stage/bgw320-505-$VER/flash/rollback.sh" <<'ROLLBACK'
+          #!/bin/bash
+          # rollback.sh -- BGW320-505 双槽回退
+          #
+          #   ./flash/rollback.sh --host root@192.168.1.1 --to 1   # 打印切回槽1的步骤
+          #   ./flash/rollback.sh --to 1                           # 只打印 CFE 命令
+          #
+          # 本板的 A/B 双槽互相独立：p2+p3 = 槽1，p6+p7 = 槽2，CFE 按 mdata 的 seq
+          # 选槽，`emmcr <N>` 强制从槽 N 引导。所以"回退"通常什么都不用写：
+          # 只要另一个槽没被动过，CFE 里切回去就行。
+          # 新槽若连续加载失败，CFE 自身会 DEMOTED/tries++，约 4 次后回退到旧槽。
+          set -euo pipefail
+          HOST=""; TO=""
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              --host) HOST=${2:?}; shift 2 ;;
+              --to) TO=${2:?1|2}; shift 2 ;;
+              -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+              *) echo "未知参数: $1" >&2; exit 2 ;;
+            esac
+          done
+          [ -n "$TO" ] || { echo "用法: $0 --to 1|2 [--host root@ip]" >&2; exit 2; }
+          case "$TO" in 1) root=p3; bootfs=p2 ;; 2) root=p7; bootfs=p6 ;; *) echo "--to 只能是 1 或 2" >&2; exit 2 ;; esac
+          echo "回退到槽 $TO："
+          echo "  1) 串口进 CFE（重启后按任意键）"
+          echo "  2) emmcr $TO"
+          echo "  3) 启动后 cat /proc/cmdline 应含 root=/dev/mmcblk0$root"
+          echo
+          echo "如果那个槽也被写坏了，从备份 dd 回去（备份必须在另一个还在跑的槽上执行）："
+          echo "  ssh \$HOST 'dd of=/dev/mmcblk0$bootfs bs=1M conv=fsync' < p2-bootfs-backup.img"
+          echo "  ssh \$HOST 'dd of=/dev/mmcblk0$root bs=4M conv=fsync' < p3-rootfs-backup.img"
+          echo
+          echo "提醒：CFE 只会用 mdata 里 seq 最大的那个槽；emmcr 是强制本次引导。"
+          if [ -n "$HOST" ]; then
+            echo "当前运行槽信息："
+            ssh "$HOST" 'cat /proc/cmdline; echo; uname -a' || true
+          fi
+          ROLLBACK
+
+          chmod +x "stage/bgw320-505-$VER/flash/install.sh" "stage/bgw320-505-$VER/flash/rollback.sh"
+
+          # ---------- README.md ----------
+          cat > "stage/bgw320-505-$VER/README.md" <<EOF
+          # BGW320-505 (BCM96858) 固件包 $VER
+
+          构建：$built（UTC），提交 \`$commit\`。
+          内核：Linux 4.1.45（本仓 kernel/ 构建，Image md5 \`$kernel_md5\`）。
+          根文件系统：ImmortalWrt 25.12 armsr/armv8（squashfs）。
+
+          ## 包内文件
+
+          | 文件 | 大小 | 写入位置 | md5 |
+          |---|---|---|---|
+          | \`bootfs.img\` | 10,485,760 B | eMMC **p2**(槽1) / **p6**(槽2) | \`$bootfs_md5\` |
+          | \`rootfs.img\` | 201,326,592 B | eMMC **p3**(槽1) / **p7**(槽2) | \`$rootfs_md5\` |
+
+          \`bootfs.img\` 里是 CFE 引导用的 \`vmlinux.lz\`（BRCM 20 B 头 + LZMA_ALONE，
+          la=0x80000）、\`96858.dtb\`，以及厂商的 \`cferam.000\`/\`secram.000\`/... 条目
+          （这些字节来自出厂基线 \`prebuilt/p2slot-v22.6.img\`，**只对 BGW320-505 有意义**）。
+          \`SHA256SUMS\` 覆盖包内所有文件，\`VERSION\` 记录版本/构建时间/三个 md5。
+
+          ## 分区与槽位
+
+          \`\`\`
+          p1 nvram | p2 bootfs1 | p3 rootfs1 | p6 bootfs2 | p7 rootfs2 | p14 data
+          槽位 1 = p2 + p3          槽位 2 = p6 + p7
+          \`\`\`
+
+          CFE 依据 mdata 里两个槽的 seq 选槽（谁新用谁），\`emmcr 1|2\` 可强制本次从槽 N 引导。
+          两槽互相独立 —— 这就是回退的全部机制。
+
+          ## 刷机前
+
+          1. 串口能进 CFE（失败时唯一的救命通道）。
+          2. 校验包：\`sha256sum -c SHA256SUMS\`，并确认 \`bootfs.img\`/\`rootfs.img\` 的 md5
+             与上面表格一致。
+          3. 记下当前槽：板上执行 \`cat /proc/cmdline\`，\`root=/dev/mmcblk0p3\` = 槽1，
+             \`root=/dev/mmcblk0p7\` = 槽2。**永远只写另一个槽。**
+
+          ## 方式 A：写非活动槽（推荐，能同时换内核）
+
+          \`\`\`bash
+          ./flash/install.sh --host root@<板子IP>          # 先看它要做什么（dry-run）
+          ./flash/install.sh --host root@<板子IP> --apply  # 真写：dd 到目标槽 + 回读 md5
+          \`\`\`
+
+          脚本做的事：判断当前槽 -> 把 \`bootfs.img\` dd 到目标槽 bootfs、\`rootfs.img\` dd 到
+          目标槽 rootfs（流式，不在板上占临时空间）-> 回读 md5 比对 -> 清掉目标槽的
+          \`/data/overlay/slot<N>\`。回读不符就停手，当前槽未被触碰。
+
+          切槽：串口进 CFE，\`emmcr 2\`（或 1）。启动后 \`cat /proc/cmdline\` 确认。
+
+          > 别在正在运行的那一槽上 dd 它的 rootfs —— 会把在用的 squashfs 写坏，
+          > 总线上的 busybox 立刻 segfault。这也是必须写"另一个槽"的原因。
+
+          ## 方式 B：sysupgrade（槽位感知，只换 rootfs）
+
+          \`\`\`bash
+          scp rootfs.img root@<板子IP>:/tmp/sysupgrade.img
+          ssh root@<板子IP> 'echo $rootfs_md5 > /tmp/sysupgrade.md5'
+          ssh root@<板子IP> 'sysupgrade -n /tmp/sysupgrade.img'
+          \`\`\`
+
+          - 写入前有 md5 闸门：\`/tmp/sysupgrade.md5\`（推荐，两阶段都读得到）或
+            \`BGW_IMAGE_MD5\` 环境变量；镜像大小必须恰好 201,326,592 B。
+          - 写序：目标 rootfs -> 目标 bootfs（**从当前活动槽克隆**）-> 目标槽 mdata seq 自增
+            -> 重启。所以 sysupgrade **不会换内核**；要换内核用方式 A，或先用方式 A 把
+            \`bootfs.img\` 写到目标槽再 sysupgrade。
+          - 失败语义：写盘或回读 md5 不符则不写 mdata、不重启，旧槽继续用；
+            mdata 写成功后新槽若加载失败，CFE 多次重试后自己回退旧槽。
+
+          ## 回滚
+
+          \`\`\`bash
+          ./flash/rollback.sh --to 1      # 打印切回槽1的步骤
+          \`\`\`
+
+          通常只需在 CFE 里 \`emmcr <另一个槽>\`：另一槽没被动过就能直接回去。
+          两个槽都坏了才需要用事先备份的镜像 dd 回去。
+
+          ## 已知差异
+
+          - 板上现役发布版的 rootfs 是 \`26d69426c509c7868266e8dc8eb28895\`；CI 从源码自建的
+            rootfs 只保证**树等价**（同一套 overlay/packages），md5 不一定相同 —— 以本包
+            \`VERSION\` 里的值为准。
+          - bootfs 是**逐字节**复现的：本包的 \`bootfs.img\` 与现役 p2/p6 相同
+            （\`$bootfs_md5\`），CI 里由 \`--expect-md5\` 强制断言。
+          EOF
+
+          # ---------- SHA256SUMS ----------
+          ( cd "stage/bgw320-505-$VER" && find . -type f ! -name SHA256SUMS -print0 \
+              | sort -z | xargs -0 sha256sum > SHA256SUMS )
+          cat "stage/bgw320-505-$VER/SHA256SUMS"
+
+          tar -C stage -czf "bgw320-505-$VER.tar.gz" "bgw320-505-$VER"
+          ls -l "bgw320-505-$VER.tar.gz"
+          echo "VER=$VER" >> "$GITHUB_ENV"
+
+      - name: show what is inside the bundle
+        run: |
+          set -euo pipefail
+          tar -tzf "bgw320-505-$VER.tar.gz"
+          tar -xzOf "bgw320-505-$VER.tar.gz" "bgw320-505-$VER/VERSION"
+
+      - name: upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bgw320-505-bundle
+          path: bgw320-505-${{ steps.ver.outputs.ver }}.tar.gz
+          if-no-files-found: error
+
+      - name: publish GitHub Release (only on a v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: bgw320-505-${{ steps.ver.outputs.ver }}.tar.gz
+          generate_release_notes: true
+          body: |
+            BGW320-505 (BCM96858) 刷机包，由 CI 从本仓库源码构建。
+
+            包内：`bootfs.img`（10 MiB，eMMC p2/p6）、`rootfs.img`（192 MiB，p3/p7）、
+            `README.md`（安装/回滚）、`VERSION`、`SHA256SUMS`、`flash/install.sh`、
+            `flash/rollback.sh`。
+
+            解压后先用 `sha256sum -c SHA256SUMS` 校验，再按 README 的「方式 A/B」刷入非活动槽。
+            刷机前务必确认串口能进 CFE，且只写非活动槽。

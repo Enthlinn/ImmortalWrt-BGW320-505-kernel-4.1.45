@@ -1,0 +1,289 @@
+# ImmortalWrt for the BGW320-505 (BCM96858, Linux 4.1.45)
+
+Self-built system image for the AT&T/Humax **BGW320-505** gateway (Broadcom
+**BCM96858**, 4×Cortex-A53): a mainline-ish **Linux 4.1.45** kernel, the vendor
+**4.1.51 module stack** (rdpa / dhd / pktflow / …) rebuilt or byte-adjusted so
+it matches this kernel's ABI, and an **ImmortalWrt 25.12** rootfs on top.
+
+Everything here is reproducible from this repository: the kernel compiles from
+source, the module set is prebuilt-but-hashed, the rootfs is assembled from a
+pinned upstream tarball plus the device overlay, and CI builds the same three
+artefacts.
+
+> **Scope.** This is a personal reverse-engineering project for one specific
+> board. Flashing overwrites the bootloader slot contents; a mistake costs an
+> evening with a serial cable. Read [刷机](#刷机) and [回滚](#回滚) before you
+> touch anything, and keep the two rollback images (`p2`/`p3`) on your PC.
+
+---
+
+## 目录
+
+| 路径 | 内容 |
+|---|---|
+| `kernel/` | Linux 4.1.45 source (Broadcom-flavoured), ABI-tuned for the vendor modules |
+| `hnd/`, `bcmdrivers/`, `kernel-include/` | BCM driver sources linked into `vmlinux` |
+| `dts/` | `96858` device tree sources |
+| `hostTools/` | host tools needed to package images (`cmplzma`, …) |
+| `prebuilt/modules/4.1.45-extra.tar.gz` | 181 modules for `/lib/modules/4.1.45/extra` |
+| `prebuilt/vendor-modules/` | untouched vendor 4.1.51 modules that must stay binary |
+| `prebuilt/p2slot-v22.6.img` | 10 MiB **bootfs** base (CFE + cferam + DTB + kernel slot) |
+| `rootfs/` | device overlay, `scripts/build-image.sh`, `prebuilt/`, upstream anchor |
+| `scripts/` | `fetch-toolchain.sh`, `build-kernel.sh`, `mk-vmlinux-lz.py`, `mk-bootfs.py` |
+| `.github/workflows/build.yml` | CI: kernel / rootfs / bootfs / release jobs |
+
+Three artefacts come out of a full build:
+
+| 产物 | 大小 | 去处 |
+|---|---|---|
+| `Image` (+ `vmlinux`) | ~8.7 MB | 打包进 bootfs |
+| `bootfs.img` | 10,485,760 B | eMMC `p2`（slot 1）或 `p6`（slot 2） |
+| `rootfs.img` | 201,326,592 B | eMMC `p3`（slot 1）或 `p7`（slot 2） |
+
+---
+
+## 快速编译
+
+### 0. 依赖
+
+```bash
+sudo apt install build-essential bc bison flex libssl-dev rsync unzip \
+                 python3 squashfs-tools xz-utils cpio git
+# 只有本地编 rootfs 才需要：
+sudo apt install gawk gettext libncurses-dev swig zlib1g-dev libelf-dev \
+                 subversion mercurial ecj fastjar java-propose-classpath
+```
+
+磁盘：内核约 15 GB，rootfs 约 40 GB（含 feeds 与 `world` 构建）。
+
+### 1. 内核（约 3 分钟，与板上 `#172` 一致的构建身份）
+
+```bash
+git clone https://github.com/Enthlinn/ImmortalWrt-BGW320-505-kernel-4.1.45
+cd ImmortalWrt-BGW320-505-kernel-4.1.45
+
+scripts/fetch-toolchain.sh          # kernel.org gcc 5.5.0 nolibc aarch64 + 2 个 host 库
+scripts/build-kernel.sh             # 产出 out/Image、out/vmlinux、out/*.dtb
+```
+
+想换构建标识（`uname -a` 里那个 `#172`）：
+
+```bash
+BUILD_VERSION=173 BUILD_TIMESTAMP="Mon Dec 15 12:00:00 CST 2026" \
+BUILD_USER=you BUILD_HOST=yourhost scripts/build-kernel.sh Image
+```
+
+### 2. rootfs 镜像（约 1 小时，需要 40 GB）
+
+需要一个 ImmortalWrt **25.12 armsr/armv8** 的 `rootfs.tar.gz` 作底（CI 的
+`rootfs-image` job 会自己从源码 `make world` 编出来并上传为 artifact；也可以
+用官方 25.12 的 armsr/armv8 rootfs 包，只要内核/包版本对得上）：
+
+```bash
+cd rootfs
+BGW_BASE_SHA256=<那个 tarball 的 sha256> \
+  scripts/build-image.sh --base /path/to/immortalwrt-25.12-...-rootfs.tar.gz --out-dir out
+# 产物：out/install-rootfs-owrt2512-v22.6.img（正好 201,326,592 B）
+```
+
+`build-image.sh` 做的事：解开 base tarball → 覆盖 `files/`（设备 overlay）→
+删 `deletions.txt` 里的路径 → 装入 `prebuilt/modules/4.1.45-extra.tar.gz` →
+按 `modes.txt` 设权限 → `mksquashfs`（xz, 128K）→ 补齐到 201,326,592 B。
+`BGW_PROFILE=exact` 时会额外比对 `EXPECTED_MD5`（本地逐字节复现用）；
+`BGW_EXPECT_MD5=""` 可跳过那一项。
+
+CI 里这一步是**从源码编 world**：`rootfs-image` job clone 上游 at
+`upstream-anchor.txt` 的 commit，喂 `seed-armsr-armv8.config` +
+`base-overrides.config` 后整树 `make world`，再走同一个 `build-image.sh`
+组装。所以 CI 产物与本地产物内容一致、字节可能不同（mksquashfs 版本差异）。
+
+### 3. bootfs 镜像（几秒）
+
+```bash
+scripts/mk-vmlinux-lz.py --kernel out/Image --out out/vmlinux.lz      # BRCM 20B 头 + LZMA_ALONE
+scripts/mk-bootfs.py --kernel-lz out/vmlinux.lz --out out/bootfs.img # 替换 base 里的 vmlinux.lz
+```
+
+`mk-bootfs.py` 以 `prebuilt/p2slot-v22.6.img` 为底，**只替换 `vmlinux.lz`**
+（需要时可用 `--dtb` 换 DTB），其余 12 个条目（`cferam.000`、`secmfg/secram`、
+`hashes.*` …）逐字节保留并重算校验，输出仍是 10 MiB 定长。
+
+参考值（本仓库当前 HEAD 应能复现）：
+
+```
+bootfs.img   a560d0758a5bb1e2c6fb7468a1f51cf8   10,485,760 B
+```
+
+> `bootfs` 里带厂商 CFE 与 cferam 的字节，仅 BGW320-505 机主可用于给本机刷机。
+
+### 4. 云编译（推荐）
+
+| 触发 | 做什么 |
+|---|---|
+| `git push` | `kernel` job：编内核 + 上传 `Image`/`vmlinux`（约 3 分钟） |
+| Actions → Run workflow | `rootfs-image` job：整树编 ImmortalWrt rootfs（约 70–80 分钟） |
+| 打 tag `v*` | 额外跑 `bootfs` + `release`，产出完整刷机包并发布到 Releases |
+
+```bash
+git tag v1.0.0 && git push origin v1.0.0     # 触发完整包 + Release
+gh run watch                                  # 看着它跑
+```
+
+发布包结构：
+
+```
+bgw320-505-<ver>/
+  README.md     安装 / 回滚
+  VERSION       版本 + 构建时间 + 三个 md5
+  bootfs.img    10 MiB
+  rootfs.img    192 MiB
+  SHA256SUMS
+  flash/        install.sh / rollback.sh（宿主侧）
+```
+
+---
+
+## 刷机
+
+板子的 flash 布局（eMMC，A/B 双槽）：
+
+```
+p1  2 KB    nvram            p6  10 MB   bootfs2   ← slot2 的 CFE+kernel+DTB
+p2  10 MB   bootfs1          p7  192 MB  rootfs2   ← slot2 的 squashfs
+p3  192 MB  rootfs1          p8/p9       mdata2（槽序号/committed）
+p4/p5       mdata1           p13 16 MB   gate（下次启动槽）
+p14 3.2 GB  /data（ext4）    p10/p11/p12 wifi/mfg/nvram2
+```
+
+**内核和 CFE 都在 bootfs 里**（`p2`/`p6` 各一份），rootfs 是另一块分区——
+所以换内核=重打 bootfs，不是换 rootfs 里的某个文件。
+
+### 方式 A：sysupgrade（推荐，槽位感知）
+
+```bash
+# 在板上：把 rootfs.img 传上去，然后
+md5sum rootfs.img                      # 记下来
+sysupgrade -T rootfs.img               # 只检查，不写
+sysupgrade -n rootfs.img               # -n：不保留配置；写非活动槽 + mdata bump + 自动重启
+```
+
+`/lib/upgrade/platform.sh` 是本板定制的：先校验 `hsqs` 魔数 / 大小 /
+4 KiB 对齐 / squashfs 超级块（可选再比一个参考 md5），然后
+
+```
+W1  dd rootfs → 非活动槽的 p3 或 p7，回读 md5
+W2  活动槽的 bootfs 克隆到目标槽（p2 ↔ p6）
+W3  mdata 目标槽 seq = max+1，committed=1
+```
+
+失败不重启、旧槽保持可用；新槽起不来时 CFE 会按 seq 回退到旧槽。
+
+### 方式 B：直接 dd（不用 sysupgrade）
+
+```bash
+# 当前跑在 slot2 时，刷 slot1：
+dd if=bootfs.img of=/dev/mmcblk0p2 bs=1M conv=fsync     # 10 MiB
+dd if=rootfs.img of=/dev/mmcblk0p3 bs=1M conv=fsync     # 192 MiB
+md5sum /dev/mmcblk0p2 /dev/mmcblk0p3                    # 回读校验
+```
+
+**三条铁律**：
+
+1. **不要在正在运行的那个槽上刷它自己的 rootfs**（`/` 是这块 squashfs，
+   写完 busybox 立刻 segfault）。要么在另一个槽运行，要么在 CFE 里做。
+2. 刷完某槽、启动它之前，删掉该槽的 overlay，否则旧内容会盖住新镜像：
+   `rm -rf /data/overlay/slot1`（或 `slot2`）。
+3. 写完必须回读 md5；`sync` 后断电会丢数据。
+
+### 回滚
+
+```bash
+# CFE 里切回另一个槽
+emmcr 1        # 从 slot1 起
+emmcr 2        # 从 slot2 起
+```
+
+两个槽都坏时：串口进 CFE（本 CFE 保护模式下按键停不住 autoboot，需要
+`/data/gate.hold.bin` 写进 p13 或直接 `bgwgate`），再从 PC 用 TFTP
+内存启动一个内核救援。刷机前请把 `/dev/mmcblk0p2`、`/dev/mmcblk0p3`
+`dd` 到电脑上留底。
+
+---
+
+## 首次开机
+
+- 管理地址 **192.168.1.254**（LAN 静态），root **无密码**（LuCI 直接进）
+- 三条 WiFi：`BGW-5.4G`（36/160）、`BGW-5.8G`（149/80）、`BGW-2.4G`（6l/40）
+- 端口：`eth0` 是面板上那个 1G 口，`eth1`–`eth3` 另外三个 1G，`eth4` 是
+  2.5G/5G 口，`sfp0` 是 SFP 笼（10G）
+
+### 三种网络模式
+
+LuCI → **网络 → 网络模式向导**，或命令行：
+
+```bash
+bgw-netmode status      # 当前模式与关键 uci 值
+bgw-netmode 1           # 应用模式 1
+```
+
+| 模式 | WAN | LAN（br-lan） | LAN 地址 | DHCP |
+|---|---|---|---|---|
+| **1（默认）** | `eth0` DHCP | `eth1 eth2 eth3 eth4 sfp0` | 192.168.1.254/24 | 开 |
+| **2** | `sfp0` DHCP | `eth0 eth1 eth2 eth3 eth4` | 192.168.1.254/24 | 开 |
+| **3（AP）** | 无 | 全部 6 个口 | DHCP 客户端 | 关 |
+
+切换是幂等的：只写有差异的 uci、改前把配置备份到
+`/data/system/netmode-backup-<时间戳>/`、日志在 `/data/system/bgw-netmode.log`。
+`bgw-netmode 1|2|3` 的退出码：0 成功 / 2 用法错 / 3 备份失败 / 4 uci 写失败 /
+5 commit 失败 / 6 记录失败 / 7 服务重载失败。
+
+> `sfp0` 由 `bcmepon` 在 AE 路径里创建；三种模式都会把
+> `/data/bgw-wan-mode` 设成对应的 `lan-ae10`/`wan-ae10` 让驱动把口拉起来。
+
+### 恢复出厂
+
+**长按 RESET 10 秒**：`bgw-resetbtn` 检测到长按后落一个 intent 文件并立即重启，
+下一次启动的 preinit 阶段会把整个 `/data`（`p14`）重新 `mkfs.ext4`，再重建
+`/data/system` 与 `/data/overlay/slot{1,2}`。
+
+短按只重启、不擦除。LuCI 里的「恢复出厂」走同一个入口（显式请求）。
+
+**这会删掉 `/data` 上的一切**（模块备份、镜像备份、日志、配置）——回滚件请留在电脑上。
+
+---
+
+## 已知限制
+
+- 只支持 BGW320-505（BCM96858）。同一 SoC 的其他板子不保证。
+- `dhd`（WiFi 驱动）**只能开机时加载一次，禁止 `rmmod`/在线重载**——试过一次直接打回 CFE。
+- WiFi 用厂商 `dhd`/`hostapd` 且依赖本内核的 ABI 定制（`sk_buff`/`net_device`
+  字段布局），所以**不要混用别处编的内核或模块**。
+- 缺少 6 个厂商模块（`opticaldet`、`bcm_spdsvc`、`tdts`、`dpicore`、`dpiqos`、`otp`），
+  没有二进制来源；当前启动路径不需要它们。
+- `eth4`（2.5G/5G）在单流 TCP 上大约 1 Gbps 封顶，多流可到 3.4 Gbps；SFP 口
+  单流可到 3 Gbps。属于 rdpa/runner 数据面的既有行为。
+- 2 号机的 1G 口在 Linux 里 `carrier=0` 是没插线，不是驱动问题。
+
+---
+
+## 校验
+
+```bash
+md5sum bootfs.img rootfs.img
+# 本仓库 HEAD 的参考值
+# a560d0758a5bb1e2c6fb7468a1f51cf8  bootfs.img   10,485,760 B
+# 26d69426c509c7868266e8dc8eb28895  rootfs.img  201,326,592 B
+```
+
+内核在板上应显示：
+
+```
+Linux BGW320-505 4.1.45 #172 SMP PREEMPT Mon Dec 14 22:22:26 CST 2026 aarch64
+```
+
+---
+
+## 许可
+
+内核与 ImmortalWrt 部分遵循各自上游许可（GPL-2.0 等）。仓库里包含 Broadcom
+的厂商二进制（CFE、部分 `.ko`），**仅限 BGW320-505 机主用于本机**，不要再分发。
