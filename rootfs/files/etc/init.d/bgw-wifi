@@ -43,20 +43,23 @@ esac
 MAC_PREFIX=$(echo "$HW_MAC" | cut -d: -f1-5)
 MAC_LAST=$(printf '%d' "0x$(echo "$HW_MAC" | cut -d: -f6)")
 echo "bgw-wifi: hw MAC base $HW_MAC"
-insmod "$MOD/dhd17.ko" iface_name=wl dhd_console_ms=250 instance_base=0 \
-	dhd_mac_base="$HW_MAC" || echo "insmod dhd17 FAILED"
-
-i=0
-while [ $i -lt 45 ] && [ ! -e /sys/class/net/wl2/address ]; do sleep 1; i=$((i+1)); done
-[ -e /sys/class/net/wl2/address ] || { echo "FATAL wl0/1/2 did not appear"; exit 1; }
-
-# per-unit nvram（每台板子的 PA/校准参数）。文件在 /data 才设，换板或缺文件都不报错。
+# per-unit nvram 必须在 insmod dhd17.ko **之前**设好：dhd 在 insmod 阶段就按
+# nvram_pathN 读文件并写进 dongle（kmsg 有 "nv path:/data/nvram-unitN.txt"）。
+# 放在 insmod 之后只会改 wlcsm store，当次 boot 不生效（kmsg 显示 nv path:(null)，
+# 四链 RSSI 不均衡、吞吐掉 15–25%）。
 # 注意用 nvram 工具本体（/opt/wifi/bin/nvram），不是 wl —— wl 会把 "set" 当整数解析并报错。
 NVRAM=/opt/wifi/bin/nvram
 for n in 0 1 2; do
 	f=/data/nvram-unit$n.txt
 	[ -x "$NVRAM" ] && [ -f "$f" ] && $NVRAM set nvram_path$n="$f"
 done
+
+insmod "$MOD/dhd17.ko" iface_name=wl dhd_console_ms=250 instance_base=0 \
+	dhd_mac_base="$HW_MAC" || echo "insmod dhd17 FAILED"
+
+i=0
+while [ $i -lt 45 ] && [ ! -e /sys/class/net/wl2/address ]; do sleep 1; i=$((i+1)); done
+[ -e /sys/class/net/wl2/address ] || { echo "FATAL wl0/1/2 did not appear"; exit 1; }
 
 # WMM 必须在这里开：dhd 已 insmod、BSS 还没 up（hostapd 在 S99），此时 wl wme 才被接受。
 # 关掉它就是 WiFi 掉速 20% 的直接原因（2026-12-14 实测 990→1178 Mbps）。

@@ -307,6 +307,9 @@ bgw_ov_mount_p14() {
 # 注意（用户明确要求）：/data 上的一切会随格式化一起消失，包括我们放的
 # rdpa*.ko、bootfs/rootfs 备份镜像、日志、配置和用户文件；脚本日志与注释
 # 都显式记录这一点，不再像旧实现那样保留 p14 底层。
+# 唯一例外：板级射频校准 `nvram-unit{0,1,2}.txt`（每台板子 3×BCM43684 的 PA/天线
+# 开关/增益，丢了 WiFi 掉速 15–25% 且无法从别的分区重建）。它们在 umount 前
+# 复制到 /tmp 的临时目录、mkfs + 重挂后原样放回 /data（md5 不变）。
 #
 # 兜底（任何一步失败都不 brick，继续正常开机）：
 #   - 目标异常 / 多挂载点 / mkfs 命令缺失 / umount 失败：拒绝格式化，保留旧
@@ -382,6 +385,19 @@ bgw_ov_wipe_data() {
 		return 1
 	fi
 
+	# --- 0) 保住板级射频校准（nvram-unit*.txt）---------------------------
+	# 只保这一类文件：它们是 dongle 的 per-unit PA/校准参数，丢了 WiFi 掉速
+	# 15–25%（2026-12-15 实测 5.8G 574→1012 Mbps），且没有别的来源可重建。
+	keep_dir=/tmp/bgw-reset-keep-nvram
+	keep_list=""
+	rm -rf "$keep_dir" 2>/dev/null
+	mkdir -p "$keep_dir" 2>/dev/null
+	for i in "$P14MP"/nvram-unit*.txt; do
+		[ -f "$i" ] || continue
+		cp -p "$i" "$keep_dir/" 2>/dev/null && keep_list="${keep_list}${keep_list:+ }$(basename "$i")"
+	done
+	[ -n "$keep_list" ] && bgw_reset_log "keep (survive wipe): $keep_list"
+
 	# --- 1) umount -------------------------------------------------------
 	sync
 	if ! umount "$P14MP" 2>/dev/null; then
@@ -430,6 +446,17 @@ bgw_ov_wipe_data() {
 		return 1
 	fi
 	bgw_ov_data_min_dirs
+	# 放回板级射频校准（mkfs 前存到 /tmp 的那几份）；顺手 chmod 0644
+	restored_nv=""
+	if [ -n "$keep_list" ]; then
+		for i in "$keep_dir"/*; do
+			[ -f "$i" ] || continue
+			cp -p "$i" "$P14MP/$(basename "$i")" 2>/dev/null && restored_nv="${restored_nv}${restored_nv:+ }$(basename "$i")"
+		done
+		chmod 0644 "$P14MP"/nvram-unit*.txt 2>/dev/null
+	fi
+	[ -n "$restored_nv" ] && bgw_reset_log "kept nvram restored: $restored_nv"
+	rm -rf "$keep_dir" 2>/dev/null
 	new_uuid=$(bgw_ov_uuid "$BGW_OVERLAY_DEV")
 	for i in "$P14MP/system" "$P14MP/overlay/slot1/upper" "$P14MP/overlay/slot1/work" \
 	         "$P14MP/overlay/slot2/upper" "$P14MP/overlay/slot2/work"; do
@@ -448,7 +475,7 @@ bgw_ov_wipe_data() {
 	bgw_ov_kmsg "factory reset done: /data reformatted (minimal dirs recreated); booting factory config"
 	bgw_reset_log "factory reset done: reason=$reason dev=$BGW_OVERLAY_DEV old_uuid=${old_uuid:-unknown} new_uuid=${new_uuid:-unknown} dirs=system,overlay/slot{1,2}/{upper,work}"
 	bgw_reset_log "note: /data/scratchpad will be re-seeded by S09 bgw-data from /etc/bgw/factory/scratchpad.seed"
-	bgw_ov_log "data-wipe-done boot_slot=$bs reason=$reason dev=$BGW_OVERLAY_DEV old_uuid=${old_uuid:-unknown} new_uuid=${new_uuid:-unknown} restored_dirs=system,overlay/slot1/{upper,work},overlay/slot2/{upper,work} backup_lost=rdpa-ko,bootfs-rootfs-img,logs $BGW_OV_WIPE_CTX"
+	bgw_ov_log "data-wipe-done boot_slot=$bs reason=$reason dev=$BGW_OVERLAY_DEV old_uuid=${old_uuid:-unknown} new_uuid=${new_uuid:-unknown} restored_dirs=system,overlay/slot1/{upper,work},overlay/slot2/{upper,work},nvram-unit*.txt backup_lost=rdpa-ko,bootfs-rootfs-img,logs $BGW_OV_WIPE_CTX"
 	bgw_reset_status "ok" "$reason" "old_uuid=${old_uuid:-unknown} new_uuid=${new_uuid:-unknown}"
 	sync
 	return 0
