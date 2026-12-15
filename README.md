@@ -266,20 +266,33 @@ bgw-netmode 1           # 应用模式 1
 
 ---
 
-## 校验
+## 校验与可复现性
 
 ```bash
 md5sum bootfs.img rootfs.img
-# 本仓库 HEAD 的参考值
+# 本地按本 README 构建（liblzma 5.4.x + mksquashfs 4.7.5）应得到：
 # a560d0758a5bb1e2c6fb7468a1f51cf8  bootfs.img   10,485,760 B
 # 26d69426c509c7868266e8dc8eb28895  rootfs.img  201,326,592 B
 ```
 
-内核在板上应显示：
+内核在板上应显示（CI 构建的默认身份是 `#168`）：
 
 ```
-Linux BGW320-505 4.1.45 #172 SMP PREEMPT Mon Dec 14 22:22:26 CST 2026 aarch64
+Linux BGW320-505 4.1.45 #168 SMP PREEMPT Sun Nov 29 07:17:53 CST 2026 aarch64
 ```
+
+**CI 出来的镜像字节会与本地不同，但内容等价**：
+
+- `bootfs`：内核里 `CONFIG_IKCONFIG=y` 内嵌 `.config`，不同 gcc/配置路径会改变
+  那一小段；LZMA 流也由 runner 的 liblzma 版本决定，所以 md5 每次构建都可能变。
+  校验要看结构：14 个条目齐全、CRC 通过、`vmlinux.lz` 解压后与 `Image` 逐字节相同
+  （`mk-bootfs.py` 每次都会做这些检查）。
+- `rootfs`：mksquashfs 版本不同会让 squashfs 字节不同；文件树内容一致。
+
+所以**刷机前请以你手上那个包的 `VERSION` / `SHA256SUMS` 为准**，
+不要拿本页的参考 md5 去核对别人的包。发布版的具体 md5 记录在
+[Releases](https://github.com/Enthlinn/ImmortalWrt-BGW320-505-kernel-4.1.45/releases)
+的 `bgw320-505-<ver>.tar.gz` 里。
 
 ---
 
