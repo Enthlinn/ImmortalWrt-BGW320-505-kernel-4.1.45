@@ -237,7 +237,7 @@ bgw_log() {
 }
 
 platform_pre_upgrade() {
-	local slot
+	local slot target
 	platform_check_image "$1" || exit 1
 	slot=$(bgw_detect_slot) || exit 1
 	{
@@ -262,6 +262,38 @@ platform_pre_upgrade() {
 			echo "MDATA_SHADOW=/dev/mmcblk0p9"
 		fi
 	} > /tmp/bgw-slot.env
+
+	# 2026-12-16: wipe the TARGET slot's persistent overlay (upper/work) before
+	# flashing. Stock OpenWrt starts an upgrade with a fresh rootfs_data; here
+	# each slot has its own overlay on p14 (/data/overlay/slotN), and keeping
+	# the old one leaked stale config/files into the newly flashed slot:
+	#   - keep-config: stale non-whitelisted files stayed (whitelisted ones
+	#     were overwritten by the restored backup), so the slot was not fresh;
+	#   - no-keep (-n): no backup is restored, yet the old /etc/config/* from
+	#     the target slot's previous boot survived, so "don't keep settings"
+	#     silently kept old settings.
+	# /data (p14) is still mounted here (pre-switch_to_ramfs); the active slot's
+	# overlay is untouched.
+	target=$((3 - slot))
+	if [ -d "/data/overlay/slot${target}" ]; then
+		rm -rf "/data/overlay/slot${target}/upper" "/data/overlay/slot${target}/work" 2>/dev/null
+		mkdir -p "/data/overlay/slot${target}/upper" "/data/overlay/slot${target}/work" 2>/dev/null
+		if [ -d "/data/overlay/slot${target}/upper" ] && [ -d "/data/overlay/slot${target}/work" ]; then
+			sync
+			bgw_log "pre-upgrade: target slot $target overlay cleared"
+		else
+			bgw_log "pre-upgrade: ERROR cannot clear target slot $target overlay; aborting"
+			exit 1
+		fi
+	else
+		bgw_log "pre-upgrade: WARN /data/overlay/slot$target missing; target overlay not cleared"
+	fi
+
+	# Drop any stale parked backup from an earlier interrupted upgrade (p14
+	# root; visible as /data/sysupgrade.tar while /data is mounted). Without
+	# this a later -n upgrade could restore an old backup at next boot.
+	rm -f /data/sysupgrade.tar /tmp/.bgw-p14/sysupgrade.tar 2>/dev/null
+
 	sync
 	bgw_log "pre-upgrade: active slot $slot; env written to /tmp/bgw-slot.env"
 }
@@ -373,9 +405,13 @@ platform_copy_config() {
 	# preinit restores it from /tmp/.bgw-p14/sysupgrade.tar (80_mount_root).
 	# The backup set itself is the stock whitelist: /etc/sysupgrade.conf +
 	# /lib/upgrade/keep.d (tar.sh builds $UPGRADE_BACKUP), NOT a whole-copy.
-	local up="$UPGRADE_BACKUP"
-	[ -n "$up" ] || up=/tmp/sysupgrade.tar
-	[ -f "$up" ] || return 0
+	local up="${UPGRADE_BACKUP:-}" cand
+	if [ -z "$up" ] || [ ! -f "$up" ]; then
+		for cand in /tmp/sysupgrade.tgz /tmp/sysupgrade.tar; do
+			if [ -f "$cand" ]; then up="$cand"; break; fi
+		done
+	fi
+	[ -n "$up" ] && [ -f "$up" ] || { bgw_log "no config backup tar found; nothing to park"; return 0; }
 	mkdir -p /mnt 2>/dev/null
 	if mount -t ext4 -o rw,noatime /dev/mmcblk0p14 /mnt 2>/dev/null; then
 		cp "$up" /mnt/sysupgrade.tar 2>/dev/null && sync

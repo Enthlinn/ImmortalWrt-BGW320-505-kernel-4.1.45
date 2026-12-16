@@ -55,13 +55,15 @@ do_mount_root() {
 		echo "- config restore -"
 		cp /etc/passwd /etc/group /etc/shadow /tmp
 		cd /
-		if [ "$t" = "/sysupgrade.tgz" ]; then
-			tar xzf /sysupgrade.tgz
-			rm -f /sysupgrade.tgz
-		else
-			tar xf "$t"
-			rm -f "$t"
+		# The backup archive is always gzip-compressed tar (/sbin/sysupgrade
+		# pipes tar through gzip; -f config also requires the 1f8b magic), so
+		# the parked copy on p14 must be extracted with -z as well. Plain
+		# "tar xf" failed with "invalid tar magic" and the rm below dropped the
+		# only copy (keep-config restored nothing; observed on v1.0.3, 2026-12-16).
+		if ! tar xzf "$t"; then
+			echo "- config restore FAILED -"
 		fi
+		rm -f "$t"
 		missing_lines /tmp/passwd /etc/passwd >> /etc/passwd
 		missing_lines /tmp/group /etc/group >> /etc/group
 		missing_lines /tmp/shadow /etc/shadow >> /etc/shadow
