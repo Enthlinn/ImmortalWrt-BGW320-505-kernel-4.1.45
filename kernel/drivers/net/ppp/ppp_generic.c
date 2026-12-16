@@ -3197,7 +3197,17 @@ ppp_create_interface(struct net *net, int unit, int *retp)
       num[0] = u<<(32-(FIELD2+FIELD1+FIELD0))>>(32-FIELD0);
       num[1] = u<<(32-(FIELD2+FIELD1))>>(32-FIELD1);
       num[2] = u<<(32-(FIELD2))>>(32-FIELD2);
-      if (num[1] == 0)
+      if (u < (1U << FIELD2))
+      {
+         /* Standard Linux pppd asks for plain sequential unit numbers
+          * (0,1,2,... from units_idr). Broadcom's field encoding puts the
+          * ppp device number/mode in the high bits; decoding a plain unit
+          * yielded num[0]==0, so every unit tried to register "ppp0" and
+          * the second PPP interface in one netns failed with EEXIST.
+          * Plain in-range units name themselves ppp<unit>. */
+         sprintf(dev->name, "ppp%d", u);
+      }
+      else if (num[1] == 0)
       {
          sprintf(dev->name, "ppp%d", num[0]);
       }
