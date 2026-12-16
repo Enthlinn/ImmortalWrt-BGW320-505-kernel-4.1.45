@@ -179,6 +179,12 @@ sysupgrade -T rootfs.img               # 只检查，不写
 sysupgrade -n rootfs.img               # -n：不保留配置；写非活动槽 + mdata bump + 自动重启
 ```
 
+默认（不带 `-n`）**保留配置**：`/etc/config/` 等白名单在升级前打包停放到 `p14`
+根目录，开机 preinit 解包进新槽；带 `-n` 时**不保留配置**。两种方式都会先清空
+目标槽的持久 overlay（`/data/overlay/slotN`），所以保留升级不会夹带旧槽残留，
+不保留升级也不会把旧配置带过来。`/data`（`p14`）是独立持久区，两种升级都不清
+除其中的日志、校准、nvram 等数据。
+
 `/lib/upgrade/platform.sh` 是本板定制的：先校验 `hsqs` 魔数 / 大小 /
 4 KiB 对齐 / squashfs 超级块（可选再比一个参考 md5），然后
 
@@ -228,6 +234,8 @@ emmcr 2        # 从 slot2 起
 - 三条 WiFi：`BGW-5.4G`（36/160）、`BGW-5.8G`（149/80）、`BGW-2.4G`（6l/40）
 - 端口：`eth0` 是面板上那个 1G 口，`eth1`–`eth3` 另外三个 1G，`eth4` 是
   2.5G/5G 口，`sfp0` 是 SFP 笼（10G）
+- PPPoE：内核自带 `ppp/pppoe`，rootfs 带 `pppd` 与 `pppoe.so` 插件，可在 uci/LuCI
+  建 `proto=pppoe` 接口（已用本地 PPPoE 服务端在 veth 上验证发现/PAP/IPCP 与 netifd 接入）
 
 ### 三种网络模式
 
