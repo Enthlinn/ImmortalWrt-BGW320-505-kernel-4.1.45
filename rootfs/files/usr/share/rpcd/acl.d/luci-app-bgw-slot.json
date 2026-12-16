@@ -1,0 +1,10 @@
+{
+	"luci-app-bgw-slot": {
+		"description": "Grant read access to BGW320-505 boot slot status",
+		"read": {
+			"ubus": {
+				"luci.bgw-slot": [ "status" ]
+			}
+		}
+	}
+}
