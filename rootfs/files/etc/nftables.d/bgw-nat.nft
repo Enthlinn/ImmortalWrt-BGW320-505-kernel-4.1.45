@@ -58,6 +58,11 @@ table ip nat {
 		# 这样可以不改脚本、不依赖启动顺序，两种角色同时可用。
 		oifname "eth0" masquerade
 		oifname "sfp0" masquerade
+		# 无线中继（WISP）模式：STA 上联口可能是 wl0/wl1/wl2 中任意一个。
+		# 未切 STA 的 wlX 在 br-lan 里，出桥包的 oifname 是 br-lan，不会误命中。
+		oifname "wl0" masquerade
+		oifname "wl1" masquerade
+		oifname "wl2" masquerade
 	}
 }
 
@@ -82,9 +87,15 @@ table ip filter {
 		# 出方向：LAN -> WAN（eth0 = GBE WAN，sfp0 = AE WAN）
 		iifname "br-lan" oifname "eth0" accept
 		iifname "br-lan" oifname "sfp0" accept
+		iifname "br-lan" oifname "wl0" accept
+		iifname "br-lan" oifname "wl1" accept
+		iifname "br-lan" oifname "wl2" accept
 		# 入方向（显式镜像；上面的 established,related 已覆盖，保留便于计数核对）
 		iifname "eth0" oifname "br-lan" ct state established,related accept
 		iifname "sfp0" oifname "br-lan" ct state established,related accept
+		iifname "wl0" oifname "br-lan" ct state established,related accept
+		iifname "wl1" oifname "br-lan" ct state established,related accept
+		iifname "wl2" oifname "br-lan" ct state established,related accept
 	}
 }
 
@@ -100,6 +111,9 @@ table ip6 nat {
 		# LAN 是 ULA fd00::/8，出 WAN 时 SNAT 成 WAN 的全局地址。
 		oifname "eth0" ip6 saddr fd00::/8 masquerade
 		oifname "sfp0" ip6 saddr fd00::/8 masquerade
+		oifname "wl0" ip6 saddr fd00::/8 masquerade
+		oifname "wl1" ip6 saddr fd00::/8 masquerade
+		oifname "wl2" ip6 saddr fd00::/8 masquerade
 	}
 }
 
@@ -126,5 +140,11 @@ table ip6 filter {
 		iifname "sfp0" oifname "br-lan" accept
 		iifname "br-lan" oifname "eth0" accept
 		iifname "eth0" oifname "br-lan" accept
+		iifname "br-lan" oifname "wl0" accept
+		iifname "wl0" oifname "br-lan" accept
+		iifname "br-lan" oifname "wl1" accept
+		iifname "wl1" oifname "br-lan" accept
+		iifname "br-lan" oifname "wl2" accept
+		iifname "wl2" oifname "br-lan" accept
 	}
 }

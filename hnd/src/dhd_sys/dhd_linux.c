@@ -12999,7 +12999,7 @@ dhd_register_if(dhd_pub_t *dhdp, int ifidx, bool need_rtnl_lock)
 	 * idempotent: when there is no board data dhd17_boardmac_apply() fails and
 	 * nothing changes).
 	 */
-	{
+	if (ifidx == 0) {
 		unsigned char board_mac[ETHER_ADDR_LEN];
 
 		if (dhd17_boardmac_apply(dhd->pub.unit, board_mac) == 0 &&

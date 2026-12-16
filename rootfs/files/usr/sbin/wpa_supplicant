@@ -1,0 +1,8 @@
+#!/bin/sh
+# LuCI feature probe (rpcd/ucode/luci) expects /usr/sbin/wpa_supplicant;
+# the vendor binary is built for /opt/wifi glibc and needs its loader.
+case "$1" in
+	-v11ac|-v11r|-v11ax|-v11k|-v11be|-veap|-vsae|-vocv|-vowe|-vmesh|-vsuiteb192|-vwep|-vwps|-vacs)
+		exit 1 ;;
+esac
+exec /opt/wifi/glibc/lib/ld-linux.so.3 --library-path /opt/wifi/glibc/lib /opt/wifi/bin/wpa_supplicant.bin "$@"

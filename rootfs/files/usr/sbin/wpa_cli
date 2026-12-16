@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /opt/wifi/glibc/lib/ld-linux.so.3 --library-path /opt/wifi/glibc/lib /opt/wifi/bin/wpa_cli.bin "$@"

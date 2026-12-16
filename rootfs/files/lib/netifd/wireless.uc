@@ -19,6 +19,7 @@ import * as ubus from 'ubus';
 const HOSTAPD_LOADER = '/opt/wifi/glibc/lib/ld-linux.so.3';
 const HOSTAPD_LIBS = '/opt/wifi/glibc/lib';
 const HOSTAPD_BIN = '/opt/wifi/bin/hostapd.bin';
+const WPA_SUPPLICANT_BIN = '/opt/wifi/bin/wpa_supplicant.bin';
 const WL_BIN = '/opt/wifi/bin/wl';
 const PIDS_FILE = '/var/run/bgw-wifi-pids';
 
@@ -47,6 +48,14 @@ function tobool(v) {
 
 function conf_path(devname) {
 	return '/var/run/hostapd-' + devname + '.conf';
+}
+
+function wpa_conf_path(devname) {
+	return '/var/run/wpa_supplicant-' + devname + '.conf';
+}
+
+function wpa_log_path(devname) {
+	return '/var/run/wpa_supplicant-' + devname + '.log';
 }
 
 // Publish the uci country of one AP interface to the dhd driver.  The dongle
@@ -140,7 +149,20 @@ function link_up(vif, up) {
 	for (let net in nets) {
 		let bridge = netifd.interface_get_bridge(net, iface_obj);
 		if (!bridge) {
-			warn('no bridge resolved for network ' + net + ' (iface ' + vif.name + ')');
+			// A STA uplink is normally assigned to a routed WAN-style
+			// network (e.g. wwan) which has no bridge; attach it as the
+			// interface's main device instead of as a bridge port.
+			if (vif.config.mode == 'sta') {
+				info('handle_link ' + vif.ifname + ' -> ' + net + ' up=' + up);
+				netifd.interface_handle_link({
+					name: net,
+					ifname: vif.ifname,
+					link_ext: true,
+					up,
+				});
+			} else {
+				warn('no bridge resolved for network ' + net + ' (iface ' + vif.name + ')');
+			}
 			continue;
 		}
 		info('handle_link ' + vif.ifname + ' -> ' + bridge + ' up=' + up);
@@ -310,6 +332,123 @@ function gen_hostapd_conf(dev, vif, htmode_use) {
 	return conf_path(dev.name);
 }
 
+function wpa_quote(s) {
+	s = replace(s ?? '', '\\', '\\\\');
+	s = replace(s, '"', '\\"');
+	return s;
+}
+
+function gen_wpa_conf(dev, vif) {
+	let vc = vif.config;
+	let enc = vc.encryption ?? 'none';
+	let key = vc.key ?? '';
+	let lines = [];
+
+	push(lines, 'ctrl_interface=/var/run/wpa_supplicant');
+	push(lines, 'ctrl_interface_group=0');
+	push(lines, 'eapol_version=1');
+	push(lines, 'ap_scan=1');
+	if (dev.config.country && length(dev.config.country) == 2)
+		push(lines, 'country=' + dev.config.country);
+
+	push(lines, 'network={');
+	push(lines, '\tssid="' + wpa_quote(vc.ssid ?? '') + '"');
+	if (vc.bssid)
+		push(lines, '\tbssid=' + vc.bssid);
+
+	let is_psk = false;
+	let km = 'NONE';
+	let proto = '';
+	if (enc == 'psk' || enc == 'psk+ccmp' || enc == 'psk+tkip') {
+		km = 'WPA-PSK'; proto = 'proto=WPA';
+		is_psk = true;
+	} else if (enc == 'psk2' || enc == 'psk2+ccmp' || enc == 'psk2+tkip') {
+		km = 'WPA-PSK'; proto = 'proto=RSN';
+		is_psk = true;
+	} else if (enc == 'psk-mixed' || enc == 'psk+psk2' || enc == 'mixed-psk') {
+		km = 'WPA-PSK'; proto = 'proto=WPA RSN';
+		is_psk = true;
+	} else if (enc == 'sae' || enc == 'sae-mixed') {
+		km = (enc == 'sae-mixed') ? 'SAE' : 'SAE';
+		proto = 'proto=RSN';
+		push(lines, '\tieee80211w=2');
+	} else if (enc != 'none' && length(enc)) {
+		warn('iface ' + vif.name + ': unsupported STA encryption ' + enc + ', falling back to open');
+	}
+
+	if (km == 'NONE') {
+		push(lines, '\tkey_mgmt=NONE');
+	} else {
+		push(lines, '\tkey_mgmt=' + km);
+		if (proto)
+			push(lines, '\t' + proto);
+		if (is_psk) {
+			if (length(key) < 8)
+				warn('iface ' + vif.name + ': WPA passphrase shorter than 8 chars, wpa_supplicant will refuse it');
+			push(lines, '\tpairwise=CCMP');
+			push(lines, '\tgroup=CCMP');
+			push(lines, '\tpsk="' + wpa_quote(key) + '"');
+		} else {
+			push(lines, '\tpairwise=CCMP');
+			push(lines, '\tgroup=CCMP');
+			push(lines, '\tsae_password="' + wpa_quote(key) + '"');
+		}
+	}
+	push(lines, '}');
+
+	let conf = '';
+	for (let l in lines)
+		conf += l + '\n';
+	writefile(wpa_conf_path(dev.name), conf);
+	return wpa_conf_path(dev.name);
+}
+
+function apsta_base_ifname(dev) {
+	if (dev.name == 'radio0') return 'wl0';
+	if (dev.name == 'radio1') return 'wl1';
+	if (dev.name == 'radio2') return 'wl2';
+	return 'wl0';
+}
+
+function apsta_pair(dev) {
+	let ap = null;
+	let sta = null;
+	for (let v in dev.vifs) {
+		if (!ap && v.config.mode == 'ap') ap = v;
+		else if (!sta && v.config.mode == 'sta') sta = v;
+	}
+	return { ap: ap, sta: sta };
+}
+
+function vif_is_active(dev, vif) {
+	if (dev.state != 'up') return false;
+	if (dev.active_vifs && dev.active_vifs[vif.name]) return true;
+	return dev.active_vif == vif;
+}
+
+// Derive a distinct locally-administered MAC for the virtual AP.
+// The dongle's RX address filter only accepts the virtual BSSID when its
+// MAC has the locally-administered bit set (matches DHD's own secondary
+// interface MAC convention: primary MAC with 0x02 in first octet).
+function apsta_mac_for(base) {
+	let out = '/tmp/bgw-apmac-' + base;
+	let cmd = "M=$(cat /sys/class/net/" + base + "/address); O=${M%%:*}; L=${M##*:}; R=${M#*:}; P=${R%:*}; B=$(printf '%02x' $(( 0x$O | 2 ))); N=$(printf '%02x' $(( (0x$L + 1) & 0xff ))); printf '%s:%s:%s' \"$B\" \"$P\" \"$N\" > " + out;
+	system(cmd);
+	let mac = '';
+	try { mac = trim(readfile(out) ?? ''); } catch (e) { mac = ''; }
+	return mac;
+}
+
+function kill_wpa(dev) {
+	for (let pid in (dev.wpa_pids ?? []))
+		system('kill ' + pid + ' 2>/dev/null');
+	let rest = find_hostapd_pids(wpa_conf_path(dev.name));
+	for (let pid in rest)
+		system('kill ' + pid + ' 2>/dev/null');
+	dev.wpa_pids = [];
+	dev.wpa_pid = null;
+}
+
 function dev_teardown(dev, silent) {
 	if (dev.state == 'teardown' || dev.state == 'down')
 		return;
@@ -320,19 +459,110 @@ function dev_teardown(dev, silent) {
 		link_up(vif, false);
 
 	kill_hostapd(dev);
+	kill_wpa(dev);
+	for (let vif in dev.vifs) {
+		if (vif.config.mode == 'sta')
+			system('ip link set ' + vif.ifname + ' down 2>/dev/null');
+	}
 
 	if (dev.proc_timer) {
 		dev.proc_timer.cancel();
 		delete dev.proc_timer;
 	}
+	if (dev.wpa_timer) {
+		dev.wpa_timer.cancel();
+		delete dev.wpa_timer;
+	}
+	if (dev.sta_wait_timer) {
+		dev.sta_wait_timer.cancel();
+		delete dev.sta_wait_timer;
+	}
+
+	if (dev.virtual_ap) {
+		let base = apsta_base_ifname(dev);
+		system('ip link set ' + dev.virtual_ap + ' down 2>/dev/null');
+		system(WL_BIN + ' -i ' + base + ' interface_remove -C 1 >/dev/null 2>&1');
+		delete dev.virtual_ap;
+	}
 
 	dev.pids = [];
 	dev.pid = null;
+	dev.active_vif = null;
+	dev.active_vifs = {};
 	dev.state = 'down';
 
 	if (!silent)
 		info('device ' + dev.name + ' down');
 }
+
+function dev_setup_sta(dev, vif) {
+	dev.active_vif = vif;
+	dev.active_vifs = {};
+	dev.active_vifs[vif.name] = true;
+
+	if (!access('/sys/class/net/' + vif.ifname, 'r')) {
+		warn('netdev ' + vif.ifname + ' not present, is the dhd driver loaded?');
+		dev.state = 'down';
+		return;
+	}
+
+	// Make sure the interface is not a bridge port and is in STA mode.
+	system('ip link set ' + vif.ifname + ' nomaster 2>/dev/null');
+	system(WL_BIN + ' -i ' + vif.ifname + ' ap 0 >/dev/null 2>&1');
+	system(WL_BIN + ' -i ' + vif.ifname + ' mpc 0 >/dev/null 2>&1');
+	if (dev.config.country && length(dev.config.country) == 2)
+		bgw_country_publish(vif.ifname, dev.config.country);
+	system('ip link set ' + vif.ifname + ' up');
+	// IPv6 relay uplink: forwarding=1 makes the kernel ignore RAs with the
+	// default accept_ra=1, so set 2 before wwan6/dhcpv6 starts and the RA
+	// default route + SLAAC address are installed on the STA interface.
+	system('echo 2 > /proc/sys/net/ipv6/conf/' + vif.ifname + '/accept_ra 2>/dev/null');
+
+	let conf = gen_wpa_conf(dev, vif);
+	info('launching wpa_supplicant for ' + dev.name + ' conf=' + conf +
+	     ' ifname=' + vif.ifname + ' ssid=' + (vif.config.ssid ?? ''));
+
+	dev.proc = netifd.process({
+		cb: () => {
+			info('wpa_supplicant process for ' + dev.name + ' exited');
+			if (dev.state == 'up' || dev.state == 'setup') {
+				dev_teardown(dev, true);
+				dev.retry = (dev.retry ?? 3) - 1;
+				if (dev.retry > 0 && dev.autostart)
+					uloop.timer(4000, () => { if (dev.autostart && dev.state == 'down') dev_setup(dev); });
+			}
+		},
+		dir: wireless.path,
+		argv: [HOSTAPD_LOADER, '--library-path', HOSTAPD_LIBS, WPA_SUPPLICANT_BIN,
+		       '-D', 'nl80211', '-i', vif.ifname, '-c', conf, '-f', wpa_log_path(dev.name)],
+		log_prefix: 'wifi',
+	});
+
+	if (!dev.proc)
+		warn('failed to spawn wpa_supplicant for ' + dev.name);
+
+	if (dev.proc_timer)
+		dev.proc_timer.cancel();
+	dev.proc_timer = uloop.timer(4000, () => {
+		let pids = find_hostapd_pids(wpa_conf_path(dev.name));
+		if (!length(pids)) {
+			warn('wpa_supplicant not alive after setup (see logread, prefix wifi)');
+			dev.state = 'down';
+			dev.retry = (dev.retry ?? 3) - 1;
+			if (dev.retry > 0 && dev.autostart)
+				uloop.timer(4000, () => { if (dev.autostart && dev.state == 'down') dev_setup(dev); });
+			return;
+		}
+		dev.wpa_pids = pids;
+		dev.wpa_pid = pids[0];
+		dev.retry = 3;
+		dev.state = 'up';
+		info('device ' + dev.name + ' up (sta), ifname=' + vif.ifname + ' pid=' + pids[0]);
+		link_up(vif, true);
+	});
+}
+
+let bgw_dev_setup_apsta = null;
 
 function dev_setup(dev) {
 	if (dev.state == 'setup') {
@@ -345,25 +575,53 @@ function dev_setup(dev) {
 	dev.state = 'setup';
 
 	let vif = null;
+	let stavif = null;
 	for (let v in dev.vifs) {
 		if (v.config.mode == 'ap') {
 			vif = v;
-			break;
+		} else if (v.config.mode == 'sta') {
+			stavif = v;
 		}
 	}
 
 	if (!vif) {
-		warn('device ' + dev.name + ': no ap iface, skipping');
+		if (stavif) {
+			dev_setup_sta(dev, stavif);
+			return;
+		}
+		warn('device ' + dev.name + ': no ap or sta iface, skipping');
 		dev.state = 'down';
+		return;
+	}
+	if (stavif) {
+		// Same-radio AP+STA: primary wlN is the STA side and virtual wlN.1
+		// is the AP side (Broadcom APSTA role model).
+		info('device ' + dev.name + ': AP and STA configured together -> APSTA ' +
+		     '(sta=' + stavif.name + ' on ' + apsta_base_ifname(dev) +
+		     ', ap=' + vif.name + ' on ' + apsta_base_ifname(dev) + '.1)');
+		bgw_dev_setup_apsta(dev, vif, stavif);
 		return;
 	}
 
 	dev.active_vif = vif;
+	dev.active_vifs = {};
+	dev.active_vifs[vif.name] = true;
 
 	if (!access('/sys/class/net/' + vif.ifname, 'r')) {
 		warn('netdev ' + vif.ifname + ' not present, is the dhd driver loaded?');
 		dev.state = 'down';
 		return;
+	}
+
+	if (dev.was_apsta) {
+		// Previous setup on this boot was APSTA (primary apsta=1);
+		// primary-AP hostapd needs apsta=0 or its BSS is torn down.
+		info('device ' + dev.name + ': resetting primary apsta=0 for AP-only mode');
+		system(WL_BIN + ' -i ' + vif.ifname + ' down >/dev/null 2>&1');
+		system(WL_BIN + ' -i ' + vif.ifname + ' apsta 0 >/dev/null 2>&1');
+		system(WL_BIN + ' -i ' + vif.ifname + ' mbss 1 >/dev/null 2>&1');
+		system(WL_BIN + ' -i ' + vif.ifname + ' up >/dev/null 2>&1');
+		delete dev.was_apsta;
 	}
 
 	let cands = ht_candidates(dev);
@@ -450,6 +708,177 @@ function dev_setup(dev) {
 	});
 }
 
+function apsta_schedule_retry(dev) {
+	dev.retry = (dev.retry ?? 3) - 1;
+	if (dev.retry > 0 && dev.autostart)
+		uloop.timer(4000, () => { if (dev.autostart && dev.state == 'down') dev_setup(dev); });
+}
+
+function apsta_start_ap(dev, apvif, stavif) {
+	let cands = ht_candidates(dev);
+	let fb = dev.fb_index ?? 0;
+	if (fb >= length(cands)) {
+		warn('apsta: device ' + dev.name + ': all htmode candidates exhausted');
+		dev.fb_index = 0;
+		dev.state = 'down';
+		return;
+	}
+	let apif = apvif.ifname;
+	system('ip link set ' + apif + ' up 2>/dev/null');
+	bgw_country_publish(apif, dev.config.country);
+	let conf = gen_hostapd_conf(dev, apvif, cands[fb]);
+	info('apsta: launching hostapd for ' + dev.name + ' conf=' + conf + ' ifname=' + apif + ' htmode=' + cands[fb]);
+
+	dev.proc = netifd.process({
+		cb: () => {
+			info('apsta: hostapd process for ' + dev.name + ' exited');
+			if (dev.state == 'up' || dev.state == 'setup') {
+				dev_teardown(dev, true);
+				apsta_schedule_retry(dev);
+			}
+		},
+		dir: wireless.path,
+		argv: [HOSTAPD_LOADER, '--library-path', HOSTAPD_LIBS, HOSTAPD_BIN, conf],
+		log_prefix: 'wifi',
+	});
+	if (!dev.proc)
+		warn('apsta: failed to spawn hostapd for ' + dev.name);
+
+	if (dev.proc_timer)
+		dev.proc_timer.cancel();
+	dev.proc_timer = uloop.timer(6000, () => {
+		let hpids = find_hostapd_pids(conf_path(dev.name));
+		let wpids = (dev.wpa_pids && length(dev.wpa_pids)) ? dev.wpa_pids : find_hostapd_pids(wpa_conf_path(dev.name));
+		if (!length(hpids) || !length(wpids)) {
+			warn('apsta: process missing after setup (hostapd=' + length(hpids) + ' wpa=' + length(wpids) + ')');
+			dev_teardown(dev, true);
+			apsta_schedule_retry(dev);
+			return;
+		}
+		dev.pids = hpids;
+		dev.pid = hpids[0];
+		dev.wpa_pids = wpids;
+		dev.wpa_pid = wpids[0];
+		dev.fb_index = 0;
+		dev.retry = 3;
+		dev.state = 'up';
+		info('apsta: device ' + dev.name + ' up, sta=' + stavif.ifname + ' (pid ' + wpids[0] + ') ap=' + apif + ' (pid ' + hpids[0] + ') htmode=' + cands[fb]);
+		link_up(apvif, true);
+		link_up(stavif, true);
+	});
+}
+
+function apsta_wait_sta(dev, apvif, stavif, tries) {
+	if (dev.state != 'setup')
+		return;
+	// netdev carrier is up as soon as the interface is up; what matters is
+	// the actual firmware association (the AP must start after the STA has
+	// associated so the dongle's chanspec is already the upstream channel).
+	let out = '/tmp/bgw-apsta-sta-' + dev.name;
+	system(WL_BIN + ' -i ' + stavif.ifname + ' status 2>/dev/null | grep -q "Not associated" && echo 0 > ' +
+	       out + ' || echo 1 > ' + out);
+	let assoc = '';
+	try { assoc = trim(readfile(out) ?? ''); } catch (e) { assoc = ''; }
+	if (assoc == '1' || tries >= 40) {
+		if (assoc != '1')
+			warn('apsta: STA ' + stavif.ifname + ' not associated after wait, starting AP anyway');
+		else
+			info('apsta: STA ' + stavif.ifname + ' associated after ' + tries + ' polls, starting AP');
+		apsta_start_ap(dev, apvif, stavif);
+		return;
+	}
+	dev.sta_wait_timer = uloop.timer(500, () => apsta_wait_sta(dev, apvif, stavif, tries + 1));
+}
+
+function dev_setup_apsta(dev, apvif, stavif) {
+	let base = apsta_base_ifname(dev);
+	apvif.ifname = base + '.1';
+	apvif.config.ifname = apvif.ifname;
+	stavif.ifname = base;
+	stavif.config.ifname = base;
+
+	if (!access('/sys/class/net/' + base, 'r')) {
+		warn('apsta: primary netdev ' + base + ' not present, is the dhd driver loaded?');
+		dev.state = 'down';
+		return;
+	}
+
+	dev.active_vif = apvif;
+	dev.active_vifs = {};
+	dev.active_vifs[apvif.name] = true;
+	dev.active_vifs[stavif.name] = true;
+
+	// Primary interface is the STA side of the APSTA pair.  The virtual
+	// BSS (wlN.1) is the AP side; never run the primary as AP with the
+	// secondary as STA (the driver's primary AP path forces apsta=0).
+	system(WL_BIN + ' -i ' + base + ' down >/dev/null 2>&1');
+	system(WL_BIN + ' -i ' + base + ' apsta 1 >/dev/null 2>&1');
+	system(WL_BIN + ' -i ' + base + ' mbss 1 >/dev/null 2>&1');
+	system(WL_BIN + ' -i ' + base + ' up >/dev/null 2>&1');
+	dev.was_apsta = true;
+
+	let apif = apvif.ifname;
+	if (!access('/sys/class/net/' + apif, 'r')) {
+		let mac = apsta_mac_for(base);
+		info('apsta: creating virtual AP ' + apif + ' on ' + base + ' mac=' + mac);
+		if (length(mac))
+			system(WL_BIN + ' -i ' + base + ' interface_create ap -m ' + mac + ' >/dev/null 2>&1');
+		else
+			warn('apsta: failed to derive MAC for ' + apif);
+		if (!access('/sys/class/net/' + apif, 'r'))
+			system('sleep 1');
+	}
+	if (!access('/sys/class/net/' + apif, 'r')) {
+		warn('apsta: virtual AP netdev ' + apif + ' not created');
+		dev.state = 'down';
+		return;
+	}
+	dev.virtual_ap = apif;
+
+	bgw_country_publish(stavif.ifname, dev.config.country);
+	bgw_country_publish(apif, dev.config.country);
+
+	system('ip link set ' + base + ' nomaster 2>/dev/null');
+	system(WL_BIN + ' -i ' + base + ' ap 0 >/dev/null 2>&1');
+	system(WL_BIN + ' -i ' + base + ' mpc 0 >/dev/null 2>&1');
+	system('ip link set ' + base + ' up 2>/dev/null');
+	system('echo 2 > /proc/sys/net/ipv6/conf/' + base + '/accept_ra 2>/dev/null');
+
+	let conf = gen_wpa_conf(dev, stavif);
+	info('apsta: launching wpa_supplicant for ' + dev.name + ' conf=' + conf + ' ifname=' + base + ' ssid=' + (stavif.config.ssid ?? ''));
+
+	dev.wpa_proc = netifd.process({
+		cb: () => {
+			info('apsta: wpa_supplicant process for ' + dev.name + ' exited');
+			if (dev.state == 'up' || dev.state == 'setup') {
+				dev_teardown(dev, true);
+				apsta_schedule_retry(dev);
+			}
+		},
+		dir: wireless.path,
+		argv: [HOSTAPD_LOADER, '--library-path', HOSTAPD_LIBS, WPA_SUPPLICANT_BIN,
+		       '-D', 'nl80211', '-i', base, '-c', conf, '-f', wpa_log_path(dev.name)],
+		log_prefix: 'wifi',
+	});
+	if (!dev.wpa_proc)
+		warn('apsta: failed to spawn wpa_supplicant for ' + dev.name);
+
+	if (dev.wpa_timer)
+		dev.wpa_timer.cancel();
+	dev.wpa_timer = uloop.timer(1000, () => {
+		let wpids = find_hostapd_pids(wpa_conf_path(dev.name));
+		dev.wpa_pids = wpids;
+		dev.wpa_pid = length(wpids) ? wpids[0] : null;
+		dev.wpa_timer = null;
+	});
+
+	if (dev.sta_wait_timer)
+		dev.sta_wait_timer.cancel();
+	dev.sta_wait_timer = uloop.timer(500, () => apsta_wait_sta(dev, apvif, stavif, 0));
+}
+
+bgw_dev_setup_apsta = dev_setup_apsta;
+
 function dev_status(dev) {
 	let interfaces = [];
 	for (let vif in dev.vifs) {
@@ -457,7 +886,7 @@ function dev_status(dev) {
 			section: vif.name,
 			config: vif.config,
 		};
-		if (dev.state == 'up' && dev.active_vif == vif)
+		if (vif_is_active(dev, vif))
 			cur.ifname = vif.ifname;
 		push(interfaces, cur);
 	}
@@ -538,8 +967,15 @@ function config_init(uci) {
 			devs = [devs];
 
 		let network = data.network;
-		if (type(network) != 'array')
+		if (type(network) == 'string') {
+			let parts = [];
+			for (let n in split(trim(network), /\s+/))
+				if (length(n))
+					push(parts, n);
+			network = parts;
+		} else if (type(network) != 'array') {
 			network = network ? [network] : [];
+		}
 
 		let vif = {
 			name,
@@ -548,6 +984,7 @@ function config_init(uci) {
 				ssid: data.ssid,
 				encryption: data.encryption,
 				key: data.key,
+				bssid: data.bssid,
 				hidden: data.hidden,
 				ieee80211r: data.ieee80211r,
 				mobility_domain: data.mobility_domain,
@@ -577,6 +1014,17 @@ function config_init(uci) {
 				             (dev.name == 'radio2') ? 'wl2' : 'wl0';
 			vif.config.ifname = vif.ifname;
 			push(dev.vifs, vif);
+		}
+	}
+
+	for (let name, dev in newdevs) {
+		let pair = apsta_pair(dev);
+		if (pair.ap && pair.sta) {
+			let base = apsta_base_ifname(dev);
+			pair.sta.ifname = base;
+			pair.sta.config.ifname = base;
+			pair.ap.ifname = base + '.1';
+			pair.ap.config.ifname = base + '.1';
 		}
 	}
 

@@ -138,6 +138,20 @@
 #endif /* BCMWAPI_WPI */
 
 static struct device *cfg80211_parent_dev = NULL;
+
+/*
+ * BGW320-505: vendor hostapd 2.7 has no usable DFS CAC path with this dhd
+ * (nl80211 start_radar_detection is not implemented) and cfg80211 blocks
+ * beaconing on IEEE80211_CHAN_RADAR / IEEE80211_CHAN_NO_IR channels.  The
+ * dongle firmware itself can run an AP on channel 100 just fine (tested via
+ * wl chanspec 100/80 + wl ap 1), so stop propagating per_chan_info RADAR /
+ * PASSIVE flags into the wiphy channel list when this option is set.
+ * Independent of firmware country selection (bgw_country).
+ */
+static int bgw_dfs_ap_ignore = 1;
+module_param(bgw_dfs_ap_ignore, int, 0644);
+MODULE_PARM_DESC(bgw_dfs_ap_ignore,
+		 "Ignore dongle RADAR/PASSIVE channel flags (allow AP on DFS channels)");
 #ifdef CUSTOMER_HW4_DEBUG
 u32 wl_dbg_level = WL_DBG_ERR | WL_DBG_P2P_ACTION;
 #else
@@ -20427,6 +20441,9 @@ wl_construct_reginfo(struct bcm_cfg80211 *cfg, u32 *bw_cap_2g, u32 *bw_cap_5g, u
 					channel = wl_chspec_host_to_driver(channel);
 					err = wldev_iovar_getint(dev, "per_chan_info", &channel);
 					if (!err) {
+						if (bgw_dfs_ap_ignore) {
+							channel &= ~(WL_CHAN_RADAR | WL_CHAN_PASSIVE);
+						}
 						if (channel & WL_CHAN_RADAR) {
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(3, 14, 0))
 							band_chan_arr[index].flags |=

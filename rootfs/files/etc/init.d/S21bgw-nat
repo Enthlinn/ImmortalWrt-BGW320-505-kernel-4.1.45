@@ -68,6 +68,9 @@ apply_steps() {
 	# 与 /etc/nftables.d/bgw-nat.nft 保持同一组接口，两个方向各两条。
 	nft add rule ip nat postrouting oifname '"eth0"' masquerade 2>/dev/null
 	nft add rule ip nat postrouting oifname '"sfp0"' masquerade 2>/dev/null
+	nft add rule ip nat postrouting oifname '"wl0"' masquerade 2>/dev/null
+	nft add rule ip nat postrouting oifname '"wl1"' masquerade 2>/dev/null
+	nft add rule ip nat postrouting oifname '"wl2"' masquerade 2>/dev/null
 	nft add table ip filter 2>/dev/null
 	# v20: input policy drop（只认 LAN 管理面 + DHCP 客户端 + ICMP 差错）
 	nft 'add chain ip filter input { type filter hook input priority 0 ; policy drop ; }' 2>/dev/null
@@ -81,8 +84,14 @@ apply_steps() {
 	nft add rule ip filter forward ct state established,related accept 2>/dev/null
 	nft add rule ip filter forward iifname '"br-lan"' oifname '"eth0"' accept 2>/dev/null
 	nft add rule ip filter forward iifname '"br-lan"' oifname '"sfp0"' accept 2>/dev/null
+	nft add rule ip filter forward iifname '"br-lan"' oifname '"wl0"' accept 2>/dev/null
+	nft add rule ip filter forward iifname '"br-lan"' oifname '"wl1"' accept 2>/dev/null
+	nft add rule ip filter forward iifname '"br-lan"' oifname '"wl2"' accept 2>/dev/null
 	nft add rule ip filter forward iifname '"eth0"' oifname '"br-lan"' ct state established,related accept 2>/dev/null
 	nft add rule ip filter forward iifname '"sfp0"' oifname '"br-lan"' ct state established,related accept 2>/dev/null
+	nft add rule ip filter forward iifname '"wl0"' oifname '"br-lan"' ct state established,related accept 2>/dev/null
+	nft add rule ip filter forward iifname '"wl1"' oifname '"br-lan"' ct state established,related accept 2>/dev/null
+	nft add rule ip filter forward iifname '"wl2"' oifname '"br-lan"' ct state established,related accept 2>/dev/null
 
 	# ---- IPv6 / NAT66 ----
 	nft add table ip6 nat 2>/dev/null
@@ -90,6 +99,9 @@ apply_steps() {
 	nft 'add chain ip6 nat postrouting { type nat hook postrouting priority 100 ; }' 2>/dev/null
 	nft add rule ip6 nat postrouting oifname '"eth0"' ip6 saddr fd00::/8 masquerade 2>/dev/null
 	nft add rule ip6 nat postrouting oifname '"sfp0"' ip6 saddr fd00::/8 masquerade 2>/dev/null
+	nft add rule ip6 nat postrouting oifname '"wl0"' ip6 saddr fd00::/8 masquerade 2>/dev/null
+	nft add rule ip6 nat postrouting oifname '"wl1"' ip6 saddr fd00::/8 masquerade 2>/dev/null
+	nft add rule ip6 nat postrouting oifname '"wl2"' ip6 saddr fd00::/8 masquerade 2>/dev/null
 	nft add table ip6 filter 2>/dev/null
 	# v20: input policy drop（ICMPv6 全放行 —— RA/RS/NS/NA 必需）
 	nft 'add chain ip6 filter input { type filter hook input priority 0 ; policy drop ; }' 2>/dev/null
@@ -105,6 +117,12 @@ apply_steps() {
 	nft add rule ip6 filter forward iifname '"sfp0"' oifname '"br-lan"' accept 2>/dev/null
 	nft add rule ip6 filter forward iifname '"br-lan"' oifname '"eth0"' accept 2>/dev/null
 	nft add rule ip6 filter forward iifname '"eth0"' oifname '"br-lan"' accept 2>/dev/null
+	nft add rule ip6 filter forward iifname '"br-lan"' oifname '"wl0"' accept 2>/dev/null
+	nft add rule ip6 filter forward iifname '"wl0"' oifname '"br-lan"' accept 2>/dev/null
+	nft add rule ip6 filter forward iifname '"br-lan"' oifname '"wl1"' accept 2>/dev/null
+	nft add rule ip6 filter forward iifname '"wl1"' oifname '"br-lan"' accept 2>/dev/null
+	nft add rule ip6 filter forward iifname '"br-lan"' oifname '"wl2"' accept 2>/dev/null
+	nft add rule ip6 filter forward iifname '"wl2"' oifname '"br-lan"' accept 2>/dev/null
 	nft_ok
 }
 

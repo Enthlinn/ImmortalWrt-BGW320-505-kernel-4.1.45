@@ -260,6 +260,33 @@ bgw-netmode 1           # 应用模式 1
 > `sfp0` 由 `bcmepon` 在 AE 路径里创建；三种模式都会把
 > `/data/bgw-wan-mode` 设成对应的 `lan-ae10`/`wan-ae10` 让驱动把口拉起来。
 
+### WiFi 中继（无线 WAN）
+
+- LuCI → **网络 → 无线 → 扫描 / 加入网络（Join Network）**：选上游 SSID、填密码、
+  zone 选 `wan`（默认）即可。加入后自动创建 `<name>`（`proto=dhcp`）和配套的
+  `<name>6`（`proto=dhcpv6`，`reqprefix=auto`）两个接口，并把该 wifi-iface 的
+  `option network` 写成 `<name> <name>6`；上游的 IPv6 前缀委托会自动分配给 LAN。
+- 5G radio 当前作为 AP 时，点「扫描」会先短暂停掉该 radio 的 AP（Broadcom 固件在
+  DFS 或含 DFS 的 AP 信道下拒绝 escan），约 0.6 秒后开始扫描，空结果会自动快速重试；
+  Dismiss / Join 或关闭弹窗后会自动 `wifi up` 恢复该 radio 的 AP（约 2–3 秒）。2.4G 与 STA 模式不收起。
+  判断是否停 AP 使用无线运行态（network.wireless status），不受页面里未保存的 STA
+  配置影响。
+- LuCI 的 WPA2-PSK（`psk2`）选项依赖系统特性 `wpasupplicant`（/usr/sbin/wpa_supplicant）；
+  rootfs 里的 `rootfs/files/usr/sbin/wpa_supplicant` / `wpa_cli` 是指向
+  `/opt/wifi/bin/wpa_supplicant.bin`（glibc loader）的包装脚本，否则 Join 弹窗会提示
+  “需要 wpa-supplicant”。浏览器若缓存了旧的 features（sessionStorage），请退出登录后
+  重新登录或关闭标签页重开。
+- 同一 radio 支持 **AP+STA 并发（APSTA）**：保留原 AP 配置再加入 STA 时，`wireless.uc`
+  自动以主接口 `wlN` 作 STA 上联、虚拟接口 `wlN.1` 作 AP 下联（`wl -i wlN interface_create ap`）。
+  虚拟 AP 的 MAC 必须是**本地管理地址**（第一字节 `|0x02`、末字节 +1），DHD 硬件的 RX
+  地址过滤只接受这种虚拟 BSSID；否则客户端认证帧会被硬件当作 bad DA 丢弃（表现：手机
+  `ASSOC_REJECT auth_no_ack_received`、hostapd 收不到事件、`rxbadda` 递增）。`wireless.uc`
+  的 `apsta_mac_for()` 已自动从 `wlN` 的 MAC 派生（如 `20:78:52:c9:7d:3d` → `22:78:52:c9:7d:3e`）。
+  反向拓扑（主接口 AP + 虚拟 STA）不可用，DHD 的主接口 AP 路径会强制 `apsta=0`。
+- DFS 信道（如 ch100）做 AP：`dhd17.ko` 带模块参数 `bgw_dfs_ap_ignore`（默认 1），
+  不把固件的 `RADAR`/`PASSIVE` 通道标志传给 cfg80211，因此 hostapd 可直接在
+  ch100 等 DFS 信道起 AP（厂商 hostapd 2.7 自带 DFS CAC 路径在本 dhd 上不可用）。
+
 ### 恢复出厂
 
 **长按 RESET 10 秒**：`bgw-resetbtn` 检测到长按后落一个 intent 文件并立即重启，
@@ -291,6 +318,9 @@ bgw-netmode 1           # 应用模式 1
 - `eth4`（2.5G/5G）在单流 TCP 上大约 1 Gbps 封顶，多流可到 3.4 Gbps；SFP 口
   单流可到 3 Gbps。属于 rdpa/runner 数据面的既有行为。
 - 2 号机的 1G 口在 Linux 里 `carrier=0` 是没插线，不是驱动问题。
+- 无线中继的 `WWAN` 接口 IPv6 依赖配套的 `<name>6` dhcpv6 接口和上游 RA/PD；上游不委托
+  前缀时只有链路本地地址。同一 radio 的 AP+STA 并发见上文，虚拟 AP 的 MAC 必须为本地管理地址
+  （`wireless.uc` 已自动派生）。
 
 ---
 

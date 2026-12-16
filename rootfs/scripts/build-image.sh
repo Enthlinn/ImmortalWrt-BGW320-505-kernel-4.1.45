@@ -199,9 +199,10 @@ check_md5 "lib/modules/4.1.45/extra/pktflow.ko"   6bdd77ebff2caf6b60c75ca02437cc
 # breaks eth4 TX, so the fix is a 4-byte patch on the shipped binary.
 # Override with BGW_EXPECT_RDPA_MD5 to build the unpatched variant.
 check_md5 "lib/modules/4.1.45/extra/rdpa.ko"      "${BGW_EXPECT_RDPA_MD5:-5ad0f0f32095e20b327449c584a95ee9}"
-# dhd17.ko is the v22.2 board build in the sanitized tree; the historical
-# (exact) image carries the same bytes, so this pin holds in both profiles.
-check_md5 "lib/modules/4.1.45/extra/dhd17.ko"     a8b59d2dcc9f7b71bb824bd9fe50ba03
+# dhd17.ko is the board build in the sanitized tree with bgw_dfs_ap_ignore
+# (allow AP on DFS/radar channels like ch100) and the boardmac guard for
+# virtual interfaces; same bytes in both profiles.
+check_md5 "lib/modules/4.1.45/extra/dhd17.ko"     d8504dff61bf1b4ae41639825c0e23f9
 
 echo "== 5/$STEPS normalize mtimes (epoch 0)"
 find "$WORK" -exec touch -h -d @0 {} +
