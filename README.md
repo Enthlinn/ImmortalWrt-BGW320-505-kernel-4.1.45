@@ -287,6 +287,20 @@ bgw-netmode 1           # 应用模式 1
   不把固件的 `RADAR`/`PASSIVE` 通道标志传给 cfg80211，因此 hostapd 可直接在
   ch100 等 DFS 信道起 AP（厂商 hostapd 2.7 自带 DFS CAC 路径在本 dhd 上不可用）。
 
+### OpenClash
+
+固件内置上游 luci feed 的 **OpenClash**（`luci-app-openclash`，Lua LuCI 兼容应用）及其依赖：
+`luci-compat`、`bash`、`curl`、`ca-bundle`、`ip-full`、`ruby`、`ruby-yaml`、`unzip`
+（`dnsmasq-full` 已是默认包）。LuCI 登录后左侧 **服务 → OpenClash** 即可进入。
+
+- 上游 OpenClash 包**不包含 clash/mihomo 核心二进制**，默认配置 `enable=0`。第一次使用请在
+  OpenClash 的「核心设置/版本」里下载（或手动上传 `clash_meta`、`clash_smart` 等）到
+  `/etc/openclash/core/`，然后开启运行。
+- 当前 4.1.45 内核的已知限制：`CONFIG_TUN` 与 `CONFIG_INET_DIAG` 未开启，4.1.45 模块集
+  也未提供 `kmod-nft-tproxy`/`kmod-tun`（设备镜像会删掉为 6.12 编的 kmod 包）。因此
+  OpenClash 的 TUN 模式/需要 `nft_tproxy` 的模式可能无法启动；需要依赖这些能力的模式请先
+  确认或另行补 4.1.45 对应模块（普通代理入站端口本身由核心用户态提供，不依赖这些 kmod）。
+
 ### 恢复出厂
 
 **长按 RESET 10 秒**：`bgw-resetbtn` 检测到长按后落一个 intent 文件并立即重启，
