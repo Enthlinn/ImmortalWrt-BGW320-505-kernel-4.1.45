@@ -290,17 +290,41 @@ bgw-netmode 1           # 应用模式 1
 ### OpenClash
 
 固件内置上游 luci feed 的 **OpenClash**（`luci-app-openclash`，Lua LuCI 兼容应用）及其依赖：
-`luci-compat`、`bash`、`curl`、`ca-bundle`、`ip-full`、`ruby`、`ruby-yaml`、`unzip`
+`luci-compat`、`bash`、`curl`、`ca-bundle`、`ip-full`、`ruby`、`ruby-yaml`、`unzip`、`tun` 所需内核模块
 （`dnsmasq-full` 已是默认包）。LuCI 登录后左侧 **服务 → OpenClash** 即可进入。
 
-- 上游 OpenClash 包**不包含 clash/mihomo 核心二进制**，默认配置 `enable=0`。第一次使用请在
-  OpenClash 的「核心设置/版本」里下载（或手动上传 `clash_meta`、`clash_smart` 等）到
-  `/etc/openclash/core/`，然后开启运行。
-- 当前 4.1.45 内核的已知限制：`CONFIG_TUN` 与 `CONFIG_INET_DIAG` 未开启，4.1.45 模块集
-  也未提供 `kmod-nft-tproxy`/`kmod-tun`（设备镜像会删掉为 6.12 编的 kmod 包）。因此
-  OpenClash 的 TUN 模式/需要 `nft_tproxy` 的模式可能无法启动；需要依赖这些能力的模式请先
-  确认或另行补 4.1.45 对应模块（普通代理入站端口本身由核心用户态提供，不依赖这些 kmod）。
-
+- **核心已预置**：Meta 核心（mihomo `alpha-gbc76c13`，aarch64 静态链接）随镜像放在
+  `/etc/openclash/core/clash_meta`（04755），`/etc/uci-defaults/zz-bgw-openclash` 首次启动写入
+  `core_version=linux-arm64`、`core_type=Meta`；配置默认 `enable=0`，在 LuCI 里开启即可，无需联网下载核心。
+  Smart/Oix 核心未预置，可在 LuCI 内按需下载。核心来源与校验见 `prebuilt/openclash/README.md`。
+- **已补齐 4.1.45 内核模块**：
+  - `tun.ko`（TUN/TAP，配合 `S23bgw-fw4-compat` 创建的 `/dev/net/tun` 节点）；
+  - `inet_diag.ko` / `tcp_diag.ko` / `udp_diag.ko`（`nft_socket`/连接跟踪诊断）；
+  - `nft_tproxy.ko`、`nft_fib.ko` / `nft_fib_ipv4.ko` / `nft_fib_ipv6.ko` / `nft_fib_inet.ko`；
+  - inet 族 NAT 链类型与表达式：`nft_chain_nat_inet.ko`、`nft_chain_route_inet.ko`、
+    `nft_masq_inet.ko`、`nft_redir_inet.ko`、`nft_nat_inet.ko`；
+  - 修补后的 `nf_tables.ko` / `nf_tables_inet.ko` / `nft_lookup.ko`（修复 4.1 上 dump 过滤、
+    `NFTA_LOOKUP_FLAGS`、route 链 inet、nat 链 inet 分发等问题）。
+  模块在 `prebuilt/modules/4.1.45-extra.tar.gz` 中，`S12bgw-nftables` 按阶段 `insmod`（含
+  `nft_fib`/`nft_tproxy`/inet NAT 链类型），`rootfs/prebuilt/modules/` 下的副本与校验和同步。
+- **fw4 骨架（`S23bgw-fw4-compat`）**：本固件的防火墙由 `S21bgw-nat` 使用 `table ip/ip6 nat|filter` 实现，
+  没有 fw4 服务。S23 在 `S21` 之后创建空的 `table inet fw4` 基链骨架（input/forward/output/srcnat/dstnat/
+  mangle_prerouting/mangle_output）及 `/dev/net/tun`，供 OpenClash 写入规则。
+  **注意**：4.1 内核对同一优先级的 nat 链只让第一条分配 null binding、后续 nat 链会跳过规则求值；
+  S21 已有空 `ip nat prerouting (-100)` 与 `masquerade postrouting (100)`，因此骨架把 `dstnat` 设为
+  **priority -110**、`srcnat` 设为 **priority 90**，必须先于 `table ip nat` 执行；否则 OpenClash 的
+  LAN 透明代理规则会被空 nat 链吞掉。
+- **LAN DHCP 不被代理**：4.1 内核下桥接/本地 DHCP 广播（UDP 67/68，目的 `255.255.255.255`）会经过
+  `inet fw4 prerouting` 的 OpenClash `openclash_mangle` 链；若广播地址不在 `localnetwork` 集合中会被
+  TPROXY 到 `127.0.0.1:7895` 导致客户端无法获取 IPv4 地址。固件附带
+  `/etc/openclash/custom/openclash_custom_localnetwork_ipv4.list`（包含完整私网段以及 `255.255.255.255`）。
+  注意 OpenClash 的逻辑是：**该文件存在时用它替代内置默认列表**，所以文件必须保留全部私网段，
+  不能只写广播地址。
+- **已验证**：Meta 核心启动、fake-ip 与 fake-ip-tun 模式均能工作（板内及 LAN 客户端经代理访问
+  HTTP/HTTPS 均 200）；`nft_tproxy`/`nft_fib`/inet NAT 链与 route 链均加载正常；`table ip nat`
+  masquerade 与 OpenClash 规则共存；LAN 客户端 DHCP 修复后开关 OpenClash 均能获取 `192.168.1.x` 租约。
+- **未验证/限制**：IPv6 透明代理与 TProxy IPv6 链未测试；Smart/Oix 核心未预置（需自行下载）；
+  OpenClash 启动时重启 `dnsmasq` 偶发与本机旧进程竞争（若 LAN 无 DHCP 可 `/etc/init.d/dnsmasq restart`）。
 ### 恢复出厂
 
 **长按 RESET 10 秒**：`bgw-resetbtn` 检测到长按后落一个 intent 文件并立即重启，

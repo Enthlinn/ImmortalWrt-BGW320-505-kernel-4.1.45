@@ -47,6 +47,14 @@ config NFT_REJECT_IPV6
 	default NFT_REJECT
 	tristate
 
+config NFT_FIB_IPV6
+	select NFT_FIB
+	tristate "nf_tables fib / ipv6 route lookup support"
+	help
+	  This module enables IPv6 FIB lookups, e.g. for reverse path filtering.
+	  It also allows query of the FIB for the route type, e.g. local, unicast,
+	  multicast or blackhole.
+
 endif # NF_TABLES_IPV6
 endif # NF_TABLES
 
@@ -320,4 +328,3 @@ endif # IP6_NF_NAT
 endif # IP6_NF_IPTABLES
 
 endmenu
-

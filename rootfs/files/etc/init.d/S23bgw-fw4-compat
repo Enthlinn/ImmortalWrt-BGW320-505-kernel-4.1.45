@@ -1,0 +1,109 @@
+#!/bin/sh /etc/rc.common
+# BGW320-505 (BCM96858) —— OpenClash / nftables 所需的最小 fw4 兼容骨架。
+#
+# 背景：
+#  - 本固件的防火墙是自定义的 `table ip/ip6 nat|filter`（S21bgw-nat，开头
+#    `flush ruleset`），没有负责执行 fw4 的服务（S19firewall 已停用）。
+#  - OpenClash 0.48 的所有 nft 规则都写 `table inet fw4` 的 hook 链
+#    （input/forward/output/srcnat/dstnat/mangle_prerouting/mangle_output），
+#    表不存在时 OpenClash 的防火墙设置全部失败。
+#  - 因此这里在 S21 之后创建一张空的 `inet fw4` 基链骨架（不含任何拦截规则，
+#    真正放行/丢弃仍由 S21 的 ip/ip6 filter 负责），并创建 /dev/net/tun 节点
+#    （板上 /dev 是 tmpfs，devtmpfs 挂在 /rom/dev，内核不会自动在 /dev 下建节点）。
+#  - S21bgw-nat 每次 start 都会 flush ruleset，因此 S21 的 start() 末尾会回调本
+#    脚本重建骨架；本脚本幂等：表已存在就什么都不做（不 flush OpenClash 规则）。
+#  - 注意：旧内核(4.1) 的 nat 钩子在第一条 nat 链分配 null binding 后，同优先级
+#    后面的 nat 链会跳过规则求值。S21 建了空的 table ip nat prerouting (-100) 与
+#    masquerade postrouting (100)，所以 OpenClash 的 inet dstnat 必须在 -110、
+#    srcnat 在 90，先于它们执行，规则才不会被空链吞掉。
+START=23
+
+LOG=/data/system/bgw-fw4.log
+
+blog() {
+	echo "$1"
+	mkdir -p /data/system 2>/dev/null
+	echo "$1" >> "$LOG" 2>/dev/null
+	return 0
+}
+
+nft_bin() {
+	if [ -x /usr/sbin/nft ]; then
+		echo /usr/sbin/nft
+	elif [ -x /sbin/nft ]; then
+		echo /sbin/nft
+	elif command -v nft >/dev/null 2>&1; then
+		command -v nft
+	else
+		echo ""
+	fi
+}
+
+ensure_tun_node() {
+	mkdir -p /dev/net 2>/dev/null
+	if [ ! -c /dev/net/tun ]; then
+		mknod /dev/net/tun c 10 200 2>/dev/null
+	fi
+	chmod 666 /dev/net/tun 2>/dev/null
+	return 0
+}
+
+ensure_fw4_table() {
+	local NFT rc
+	NFT=$(nft_bin)
+	if [ -z "$NFT" ]; then
+		blog "BGW-FW4: SKIP nft 用户态不存在"
+		return 0
+	fi
+	if "$NFT" list table inet fw4 >/dev/null 2>&1; then
+		return 0
+	fi
+	cat > /tmp/bgw-fw4-skel.nft <<'EOF'
+table inet fw4 {
+	chain input_wan {
+	}
+	chain input {
+		type filter hook input priority 0;
+		iifname "eth0" jump input_wan
+		iifname "sfp0" jump input_wan
+		iifname "wl1" jump input_wan
+	}
+	chain forward {
+		type filter hook forward priority 0;
+	}
+	chain output {
+		type filter hook output priority 0;
+	}
+	chain srcnat {
+		type nat hook postrouting priority 90;
+	}
+	chain dstnat {
+		type nat hook prerouting priority -110;
+	}
+	chain mangle_prerouting {
+		type filter hook prerouting priority -150;
+	}
+	chain mangle_output {
+		type route hook output priority -150;
+	}
+}
+EOF
+	"$NFT" -f /tmp/bgw-fw4-skel.nft 2>/tmp/bgw-fw4-skel.err
+	rc=$?
+	rm -f /tmp/bgw-fw4-skel.nft
+	if [ $rc -eq 0 ] && "$NFT" list table inet fw4 >/dev/null 2>&1; then
+		blog "BGW-FW4: OK inet fw4 骨架已创建"
+	else
+		blog "BGW-FW4: FAIL inet fw4 骨架创建失败 rc=$rc: $(tr '\n' ' ' < /tmp/bgw-fw4-skel.err 2>/dev/null)"
+	fi
+	rm -f /tmp/bgw-fw4-skel.err
+	return 0
+}
+
+start() {
+	ensure_tun_node
+	ensure_fw4_table
+	return 0
+}
+
+stop() { return 0; }

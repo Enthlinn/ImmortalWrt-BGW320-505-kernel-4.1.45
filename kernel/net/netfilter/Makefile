@@ -102,6 +102,14 @@ obj-$(CONFIG_NFT_COUNTER)	+= nft_counter.o
 obj-$(CONFIG_NFT_LOG)		+= nft_log.o
 obj-$(CONFIG_NFT_MASQ)		+= nft_masq.o
 obj-$(CONFIG_NFT_REDIR)		+= nft_redir.o
+obj-$(CONFIG_NFT_FIB)		+= nft_fib.o
+obj-$(CONFIG_NFT_FIB_INET)	+= nft_fib_inet.o
+obj-$(CONFIG_NFT_TPROXY)	+= nft_tproxy.o
+obj-$(CONFIG_NFT_CHAIN_NAT_INET) += nft_chain_nat_inet.o
+obj-$(CONFIG_NFT_MASQ_INET)	+= nft_masq_inet.o
+obj-$(CONFIG_NFT_REDIR_INET)	+= nft_redir_inet.o
+obj-$(CONFIG_NFT_NAT_INET)	+= nft_nat_inet.o
+obj-$(CONFIG_NFT_CHAIN_ROUTE_INET) += nft_chain_route_inet.o
 
 # generic X tables 
 obj-$(CONFIG_NETFILTER_XTABLES) += x_tables.o xt_tcpudp.o

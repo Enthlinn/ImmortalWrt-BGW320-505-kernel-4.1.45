@@ -1,0 +1,14 @@
+# OpenClash localnetwork bypass list.
+# When this file exists OpenClash uses it INSTEAD of its built-in defaults,
+# so the default private ranges must be kept in full; 255.255.255.255 is added
+# so DHCP broadcasts are not captured by the TPROXY/redirect rules.
+0.0.0.0/8
+127.0.0.0/8
+10.0.0.0/8
+169.254.0.0/16
+192.168.0.0/16
+224.0.0.0/4
+240.0.0.0/4
+172.16.0.0/12
+100.64.0.0/10
+255.255.255.255

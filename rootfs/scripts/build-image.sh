@@ -165,6 +165,20 @@ for t in "${ROOT_DIR}/prebuilt/modules/4.1.45-extra.tar.gz"; do
 	tar -xzf "$t" -C "$WORK"
 done
 
+# Preinstalled OpenClash Meta core (offline-ready; OpenClash expects
+# /etc/openclash/core/clash_meta, mode 4755).
+CORE_TGZ="${ROOT_DIR}/../prebuilt/openclash/clash-linux-arm64.tar.gz"
+CORE_SUMS="${ROOT_DIR}/../prebuilt/openclash/sha256sum.txt"
+[ -f "$CORE_TGZ" ] || { echo "FATAL: missing $CORE_TGZ" >&2; exit 1; }
+[ -f "$CORE_SUMS" ] || { echo "FATAL: missing $CORE_SUMS" >&2; exit 1; }
+( cd "$(dirname "$CORE_TGZ")" && sha256sum -c "$(basename "$CORE_SUMS")" >/dev/null ) || {
+	echo "FATAL: OpenClash core checksum mismatch" >&2; exit 1; }
+mkdir -p "${WORK}/etc/openclash/core"
+tar -xzf "$CORE_TGZ" -C "${WORK}/etc/openclash/core" clash
+mv -f "${WORK}/etc/openclash/core/clash" "${WORK}/etc/openclash/core/clash_meta"
+chmod 4755 "${WORK}/etc/openclash/core/clash_meta"
+echo "   OpenClash core: $(md5sum "${WORK}/etc/openclash/core/clash_meta" | cut -d' ' -f1) (clash_meta)"
+
 if [ "$PROFILE" = exact ]; then
 	echo "== 4b/$STEPS exact profile: restore operator-supplied original files"
 	[ -d "$REPRO_OVERLAY" ] || { echo "FATAL: --repro-overlay is not a directory" >&2; exit 1; }

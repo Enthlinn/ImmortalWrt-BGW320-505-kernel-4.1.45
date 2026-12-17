@@ -150,6 +150,9 @@ start() {
 		apply_file
 		if nft_ok; then
 			blog "BGW-NAT: OK ruleset 已生效（第 $i 次尝试）"
+			# S21 flushed the whole ruleset; recreate the empty inet fw4 base
+			# chains OpenClash writes into (S23 script, idempotent).
+			[ -x /etc/init.d/S23bgw-fw4-compat ] && /etc/init.d/S23bgw-fw4-compat start >/dev/null 2>&1
 			return 0
 		fi
 		blog "BGW-NAT: 第 $i 次应用后复验未看到完整 NAT（v4 masquerade / v6 masquerade），重试"
@@ -161,6 +164,7 @@ start() {
 	else
 		blog "BGW-NAT: FAIL ruleset 仍不完整，需人工介入"
 	fi
+	[ -x /etc/init.d/S23bgw-fw4-compat ] && /etc/init.d/S23bgw-fw4-compat start >/dev/null 2>&1
 	return 0
 }
 

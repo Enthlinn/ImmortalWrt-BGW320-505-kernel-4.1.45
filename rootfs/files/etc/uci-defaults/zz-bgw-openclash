@@ -1,0 +1,13 @@
+#!/bin/sh
+# BGW320-505 OpenClash defaults: the Meta core is preinstalled in the image
+# as /etc/openclash/core/clash_meta (linux-arm64).  The upstream luci-openclash
+# uci-defaults derives core_version from DISTRIB_ARCH; force it here as well so
+# a board whose config was created earlier (core_version '0') still finds the
+# bundled core without downloading anything.
+[ -f /etc/config/openclash ] || exit 0
+if uci -q get openclash >/dev/null 2>&1; then
+	uci -q set openclash.config.core_version='linux-arm64'
+	uci -q set openclash.config.core_type='Meta'
+	uci -q commit openclash
+fi
+exit 0

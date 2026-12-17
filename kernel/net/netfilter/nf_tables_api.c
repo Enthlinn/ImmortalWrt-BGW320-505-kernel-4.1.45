@@ -469,8 +469,15 @@ static int nf_tables_dump_tables(struct sk_buff *skb,
 	const struct nft_af_info *afi;
 	const struct nft_table *table;
 	unsigned int idx = 0, s_idx = cb->args[0];
+	struct nlattr *nla[NFTA_TABLE_MAX + 1];
 	struct net *net = sock_net(skb->sk);
 	int family = nfmsg->nfgen_family;
+	int err;
+
+	err = nlmsg_parse(cb->nlh, sizeof(struct nfgenmsg), nla,
+			  NFTA_TABLE_MAX, nft_table_policy);
+	if (err < 0)
+		return err;
 
 	rcu_read_lock();
 	cb->seq = net->nft.base_seq;
@@ -480,6 +487,9 @@ static int nf_tables_dump_tables(struct sk_buff *skb,
 			continue;
 
 		list_for_each_entry_rcu(table, &afi->tables, list) {
+			if (nla[NFTA_TABLE_NAME] &&
+			    nla_strcmp(nla[NFTA_TABLE_NAME], table->name))
+				continue;
 			if (idx < s_idx)
 				goto cont;
 			if (idx > s_idx)
@@ -1018,8 +1028,15 @@ static int nf_tables_dump_chains(struct sk_buff *skb,
 	const struct nft_table *table;
 	const struct nft_chain *chain;
 	unsigned int idx = 0, s_idx = cb->args[0];
+	struct nlattr *nla[NFTA_CHAIN_MAX + 1];
 	struct net *net = sock_net(skb->sk);
 	int family = nfmsg->nfgen_family;
+	int err;
+
+	err = nlmsg_parse(cb->nlh, sizeof(struct nfgenmsg), nla,
+			  NFTA_CHAIN_MAX, nft_chain_policy);
+	if (err < 0)
+		return err;
 
 	rcu_read_lock();
 	cb->seq = net->nft.base_seq;
@@ -1029,7 +1046,14 @@ static int nf_tables_dump_chains(struct sk_buff *skb,
 			continue;
 
 		list_for_each_entry_rcu(table, &afi->tables, list) {
+			if (nla[NFTA_CHAIN_TABLE] &&
+			    nla_strcmp(nla[NFTA_CHAIN_TABLE], table->name))
+				continue;
 			list_for_each_entry_rcu(chain, &table->chains, list) {
+				if (nla[NFTA_CHAIN_NAME] &&
+				    nla_strcmp(nla[NFTA_CHAIN_NAME],
+					       chain->name))
+					continue;
 				if (idx < s_idx)
 					goto cont;
 				if (idx > s_idx)
@@ -1816,8 +1840,15 @@ static int nf_tables_dump_rules(struct sk_buff *skb,
 	const struct nft_chain *chain;
 	const struct nft_rule *rule;
 	unsigned int idx = 0, s_idx = cb->args[0];
+	struct nlattr *nla[NFTA_RULE_MAX + 1];
 	struct net *net = sock_net(skb->sk);
 	int family = nfmsg->nfgen_family;
+	int err;
+
+	err = nlmsg_parse(cb->nlh, sizeof(struct nfgenmsg), nla,
+			  NFTA_RULE_MAX, nft_rule_policy);
+	if (err < 0)
+		return err;
 
 	rcu_read_lock();
 	cb->seq = net->nft.base_seq;
@@ -1827,7 +1858,14 @@ static int nf_tables_dump_rules(struct sk_buff *skb,
 			continue;
 
 		list_for_each_entry_rcu(table, &afi->tables, list) {
+			if (nla[NFTA_RULE_TABLE] &&
+			    nla_strcmp(nla[NFTA_RULE_TABLE], table->name))
+				continue;
 			list_for_each_entry_rcu(chain, &table->chains, list) {
+				if (nla[NFTA_RULE_CHAIN] &&
+				    nla_strcmp(nla[NFTA_RULE_CHAIN],
+					       chain->name))
+					continue;
 				list_for_each_entry_rcu(rule, &chain->rules, list) {
 					if (!nft_rule_is_active(net, rule))
 						goto cont;

@@ -26,7 +26,7 @@ static void nft_inet_hook_ops_init(struct nf_hook_ops *ops, unsigned int n)
 		afi = &nft_af_ipv6;
 
 	ops->pf = afi->family;
-	if (afi->hooks[ops->hooknum])
+	if (ops->hook == NULL && afi->hooks[ops->hooknum])
 		ops->hook = afi->hooks[ops->hooknum];
 }
 
