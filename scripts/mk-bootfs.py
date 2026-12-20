@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-# mk-bootfs.py -- 用 prebuilt/p2slot-cfe33.img（CFE 0033 bootfs 基线）重打
+# mk-bootfs.py -- 用 prebuilt/p2slot-cfe34.img（CFE 0034 bootfs 基线）重打
 # BGW320-505 的 10 MiB bootfs 镜像：只替换 vmlinux.lz（以及可选的 96858.dtb），
 # 其余条目逐字节保留并逐条复核 CRC。
 #
-# 说明：CFE 0033 起，内核与 DTB 的权威副本在 rootfs 分区 0x08000000 处
+# 说明：CFE 0033 起（0034 保持同一布局），内核与 DTB 的权威副本在 rootfs 分区 0x08000000 处
 # （scripts/mk-os-container.py 打包进 rootfs.img）；bootfs 里的 vmlinux.lz /
 # 96858.dtb 只作为旧 rootfs 镜像的回退。
 #
 #   scripts/mk-bootfs.py --kernel-lz out/vmlinux.lz --out out/bootfs.img
 #   scripts/mk-bootfs.py --kernel-lz out/vmlinux.lz --dtb factory \
 #       --out out/bootfs.img --json out/bootfs.json \
-#       --expect-md5 f0b317aae35ed64a00f7356c0c7d91f4
+#       --expect-md5 0e6da9f65100777c7a11d0438b28eb33
 #
 # ---------------------------------------------------------------------------
 # bootfs 容器格式（BIG-endian；真值：CFE 的
@@ -31,19 +31,20 @@
 #   没有 init/final xor；等价于 zlib.crc32(data, init ^ 0xFFFFFFFF) ^ 0xFFFFFFFF，
 #   初值 0xFFFFFFFF。本脚本用 zlib 快路径实现，启动时自检一次。
 #
-# 基线镜像 prebuilt/p2slot-cfe33.img（10,485,760 B，md5 40b8cd5f…）是
-# CFE 0033 的 bootfs（work/cfe-0033/out/p2slot-0033.img）：cferam.000 是自编
-# CFE 0033（能从 rootfs 分区读内核/DTB），其余条目（secram.000 / secmfg.000 /
+# 基线镜像 prebuilt/p2slot-cfe34.img（10,485,760 B，md5 484b7421…）是
+# CFE 0034 的 bootfs（work/cfe-0033/out/p2slot-0034.img / deliverables/CFE-0034）：cferam.000 是自编
+# CFE 0034（读取 rootfs 0x08000000 内核/DTB 的布局同 0033，并新增网页裸 rootfs 上传/槽切换/运行槽显示等），其余条目（secram.000 / secmfg.000 /
 # hashes.* / vmlinux.lz / 96858.dtb 等）与板上 p6 模板一致，**只对
 # BGW320-505（BCM96858）有意义**，不要拿到别的机器上写。重打时只替换
 # vmlinux.lz（与 --dtb factory 时的 96858.dtb），其余条目一个字节都不动。
 #
-# 历史对照：v1.0.0/v1.0.1 用出厂基线 p2slot-v22.6.img 曾逐字节复现旧 bootfs（a560d075…）。
-# 现基线换成 CFE 0033 后 md5 变为本地参考值 f0b317aa…（取决于 runner 的 liblzma）。
+# 历史对照：v1.0.0/v1.0.1 用出厂基线 p2slot-v22.6.img 曾逐字节复现旧 bootfs（a560d075…）；
+# v1.0.2–v1.0.7 用旧 0033 基线 prebuilt/p2slot-cfe33.img（md5 40b8cd5f…，仍保留作历史备份）。
+# 现基线换成 CFE 0034 后 md5 变为本地参考值 0e6da9f6…（取决于 runner 的 liblzma）。
 # 结构：
 #   * Image（本仓 4.1.45 内核）经 scripts/mk-vmlinux-lz.py --la 0x80000 压出的
 #     vmlinux.lz 是确定的（3,046,663 B，md5 eaed3309…）；
-#   * 其余 13 个条目（含 cferam.000 等）来自基线 prebuilt/p2slot-cfe33.img，
+#   * 其余 13 个条目（含 cferam.000 等）来自基线 prebuilt/p2slot-cfe34.img，
 #     原样保留并逐条复核 CRC（该基线的 CRC 已是重算过的规范值；历史出厂
 #     基线 p2slot-v22.6.img 里 cferam 的 dataCrc 是陈旧值，会在重打时被重算）；
 #   * 96858.dtb：基线的 96858.dtb 条目来自旧出厂镜像（3882 B），而板上现役
@@ -74,11 +75,11 @@ DATA_ALIGN = 16
 END_BLOCK = 16
 
 # 基线 bootfs（出厂 v22.6）的 md5 / 大小
-BASE_MD5 = "40b8cd5f46d840a84000dd50d56b28e9"   # prebuilt/p2slot-cfe33.img (CFE 0033)
+BASE_MD5 = "484b74214c93350e3a8a87c4294aaa5b"   # prebuilt/p2slot-cfe34.img (CFE 0034)
 BASE_SIZE = PART_SIZE
 
 # 现役 bootfs（板上 p2/p6）的 md5 —— CI/本地验收目标
-SHIPPING_MD5 = "f0b317aae35ed64a00f7356c0c7d91f4"  # local reference: CFE 0033 base + current kernel (liblzma dependent)
+SHIPPING_MD5 = "0e6da9f65100777c7a11d0438b28eb33"  # local reference: CFE 0034 base + current kernel (liblzma dependent)
 
 # dtb 预算（CFE 的 fdt_prepare / fdt_open_into）：
 #   len + BLPARMS_LEN(1024) <= CFG_DTB_MAX_SIZE(0x10000)
@@ -348,7 +349,7 @@ def main():
     ap = argparse.ArgumentParser(
         prog="mk-bootfs.py",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="用 prebuilt/p2slot-cfe33.img（CFE 0033 bootfs 基线）重打 10 MiB\n"
+        description="用 prebuilt/p2slot-cfe34.img（CFE 0034 bootfs 基线）重打 10 MiB\n"
                     "bootfs：替换 vmlinux.lz（可选替换 96858.dtb），其余条目逐字节保留。",
         epilog="dtb 选择（--dtb）：\n"
                "  base     不换 dtb，保留基线里的出厂 3882 B 条目（缺省，最保守）\n"
@@ -359,7 +360,7 @@ def main():
                "  scripts/mk-vmlinux-lz.py --kernel out/Image --out out/vmlinux.lz --la 0x80000\n"
                "  scripts/mk-bootfs.py --kernel-lz out/vmlinux.lz --dtb factory \\\n"
                "      --out out/bootfs.img --json out/bootfs.json \\\n"
-               "      --expect-md5 f0b317aae35ed64a00f7356c0c7d91f4\n\n"
+               "      --expect-md5 0e6da9f65100777c7a11d0438b28eb33\n\n"
                "退出码：0 全部检查通过；1 有检查失败（见 problems / JSON 报告）。")
     ap.add_argument("--kernel-lz", required=True, metavar="PATH",
                     help="scripts/mk-vmlinux-lz.py 产出的 vmlinux.lz（BRCM 20 B 头 + LZMA）")
@@ -371,8 +372,8 @@ def main():
                     help="96858.dtb 的来源（缺省 factory = prebuilt/96858-bootfs.dtb，"
                          "也就是 board 现役 bootfs 用的那份；base = 不替换，保留基线里的"
                          " 3882 B 出厂条目）")
-    ap.add_argument("--base", default="prebuilt/p2slot-cfe33.img", metavar="PATH",
-                    help="bootfs 基线镜像（缺省 prebuilt/p2slot-cfe33.img，内含 CFE 0033）")
+    ap.add_argument("--base", default="prebuilt/p2slot-cfe34.img", metavar="PATH",
+                    help="bootfs 基线镜像（缺省 prebuilt/p2slot-cfe34.img，内含 CFE 0034）")
     ap.add_argument("--base-md5", default=BASE_MD5, metavar="HEX",
                     help="基线的期望 md5（缺省 %s；传 '' 跳过校验）" % BASE_MD5)
     ap.add_argument("--la", default="0x80000", metavar="ADDR",

@@ -17,10 +17,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # bootfs job 的本地参考 md5：CFE 0033 基线 prebuilt/p2slot-cfe33.img +
+  # bootfs job 的本地参考 md5：CFE 0034 基线 prebuilt/p2slot-cfe34.img +
   # 4.1.45 内核 + --dtb factory。不同 runner 的 liblzma 会重新编码 LZMA 流，
   # 所以 md5 不同只打印 NOTE；硬门是 mk-bootfs.py 的结构/CRC/内核回读断言。
-  BOOTFS_MD5: f0b317aae35ed64a00f7356c0c7d91f4
+  BOOTFS_MD5: 0e6da9f65100777c7a11d0438b28eb33
   # rootfs 槽镜像的固定大小（squashfs，p3/p7）
   ROOTFS_SIZE: "201326592"
 
@@ -82,9 +82,9 @@ jobs:
   #
   # 流水线：
   #   out/Image --(BRCM 20B 头 + LZMA_ALONE, la=0x80000)--> vmlinux.lz
-  #   prebuilt/p2slot-cfe33.img (CFE 0033) + vmlinux.lz + 96858.dtb(factory) --> bootfs.img
+  #   prebuilt/p2slot-cfe34.img (CFE 0034) + vmlinux.lz + 96858.dtb(factory) --> bootfs.img
   #
-  # 注意：CFE 0033 起，内核+DTB 的权威副本在 rootfs.img 的 0x08000000 容器里
+  # 注意：CFE 0034 起（0033 同布局），内核+DTB 的权威副本在 rootfs.img 的 0x08000000 容器里
   # （rootfs-image job 嵌入）；bootfs 里的 vmlinux.lz/96858.dtb 只作旧 rootfs
   # 镜像的回退。这里仍把它们打成当前内核，保证首次安装/回退两条路一致。
   #
@@ -128,7 +128,7 @@ jobs:
       - name: pack bootfs.img (10 MiB) and check it against the shipping bootfs
         run: |
           python3 scripts/mk-bootfs.py \
-            --base prebuilt/p2slot-cfe33.img \
+            --base prebuilt/p2slot-cfe34.img \
             --kernel-lz build/vmlinux.lz \
             --dtb factory \
             --out build/bootfs.img \
@@ -141,7 +141,7 @@ jobs:
           # LZMA 流重新编码，md5 就变了。真正保证的是 mk-bootfs.py 自己做的
           # 那套检查：14 条目/CRC 全过 + 解压回来的内核与 out/Image 逐字节相同。
           if [ "$got" = "$BOOTFS_MD5" ]; then
-            echo "OK: bootfs 与本地参考 md5 逐字节相同（CFE 0033 基线）"
+            echo "OK: bootfs 与本地参考 md5 逐字节相同（CFE 0034 基线）"
           else
             echo "NOTE: bootfs md5 与本地参考不同（$got vs $BOOTFS_MD5，多半是 runner 的 liblzma）"
             echo "      容器结构、CRC 与内核回读已通过，发布包以本次 md5 为准。"
@@ -162,7 +162,7 @@ jobs:
   # Rootfs image: ImmortalWrt 25.12 (armsr/armv8) from source + the device
   # overlay in rootfs/ + the pinned 4.1.45 module set, assembled into the
   # 201,326,592 byte slot image, with the kernel+dtb OS container embedded at
-  # 0x08000000 (CFE 0033 reads the kernel from the rootfs partition there, so
+  # 0x08000000 (CFE 0034 reads the kernel from the rootfs partition there, so
   # a rootfs flash -- sysupgrade / LuCI / dd -- carries the kernel too).
   #
   # This needs a 15-20 GB build tree and 1-3 hours, so it runs on manual
@@ -399,9 +399,9 @@ jobs:
           #   rootfs 分区(p3/p7)，写后回读 md5，再清掉目标槽的 /data/overlay/slot<N>。
           #   切槽由 CFE 的 `emmcr 1|2` 完成（脚本最后会打印命令）。
           # 方式 B(sysupgrade)：board 的 sysupgrade 会把 rootfs 写到非活动槽，并把
-          #   当前活动槽的 bootfs 克隆到目标槽。CFE 0033 起 rootfs.img 自带内核+DTB
+          #   当前活动槽的 bootfs 克隆到目标槽。CFE 0034 起（0033 同布局） rootfs.img 自带内核+DTB
           #   （0x08000000 的 OS 容器），所以 rootfs 一换内核就跟着换；前提是板上
-          #   bootfs 已经是 CFE 0033 —— 板子还是旧 CFE 时先用方式 A 刷一次。
+          #   bootfs 已经是 CFE 0034 —— 板子还是旧 CFE 时先用方式 A 刷一次。
           #
           # 需要：ssh/scp 免密（密钥）到板子；镜像与本脚本在同一个包里。
           set -euo pipefail
@@ -458,7 +458,7 @@ jobs:
             ssh "$HOST" 'sysupgrade -n /tmp/sysupgrade.img'
           说明：sysupgrade 把 rootfs 写到目标槽，并把当前活动槽的 bootfs 克隆到目标槽，
                 做完会自增目标槽的 mdata seq 并重启，由 CFE 选新槽。
-                rootfs.img 自带内核+DTB（CFE 0033 从 0x08000000 读），所以内核/DTB
+                rootfs.img 自带内核+DTB（CFE 0034 从 0x08000000 读），所以内核/DTB
                 随 rootfs 一起更新；bootfs 只是克隆（CFE 不变）。
           EOM
             [ "$APPLY" = 1 ] || { echo "（dry-run，未执行；加 --apply 真刷）"; exit 0; }
@@ -466,7 +466,7 @@ jobs:
             ssh "$HOST" "echo $want_rootfs > /tmp/sysupgrade.md5"
             ssh "$HOST" 'sync; sysupgrade -n /tmp/sysupgrade.img'
             echo "已提交 sysupgrade，板子会重启并从槽 $tgt 引导。"
-            echo "注意：CFE 0033 起内核+DTB 随 rootfs.img 一起换；bootfs（CFE）本身没换。"
+            echo "注意：CFE 0034 起（0033 同布局）内核+DTB 随 rootfs.img 一起换；bootfs（CFE）本身没换。"
             exit 0
           fi
 
@@ -566,11 +566,13 @@ jobs:
           | \`bootfs.img\` | 10,485,760 B | eMMC **p2**(槽1) / **p6**(槽2) | \`$bootfs_md5\` |
           | \`rootfs.img\` | 201,326,592 B | eMMC **p3**(槽1) / **p7**(槽2) | \`$rootfs_md5\` |
 
-          \`bootfs.img\` 里是自编 **CFE 0033**（\`cferam.000\`，会先到 rootfs 分区
+          \`bootfs.img\` 里是自编 **CFE 0034**（\`cferam.000\`，会先到 rootfs 分区
           （p3/p7）偏移 0x08000000 读内核+DTB，再回退到 bootfs 里的副本）、回退用的
           \`vmlinux.lz\`（BRCM 20 B 头 + LZMA_ALONE，la=0x80000）与 \`96858.dtb\`，以及
           \`secram.000\`/\`secmfg.000\`/\`hashes.*\` 等固定条目（来自基线
-          \`prebuilt/p2slot-cfe33.img\`，**只对 BGW320-505 有意义**）。
+          \`prebuilt/p2slot-cfe34.img\`，**只对 BGW320-505 有意义**）。
+
+          CFE 0034（相对 0033）：控制台 /run.html 保留命令输出不再刷 `Waiting for connection`；upload.cgi/parse_post_data 支持直接上传 192 MiB 裸 rootfs 镜像（精确大小 201326592、`hsqs`、0x08000000+16 处 `vmlinux.lz`），自动写非活动槽、bump mdata、置 gate BOOT-ALWAYS 并重启；/part.html 显示当前运行槽并禁用该槽写入；首页增加 `下次从槽 1/2 启动` 按钮并显示当前槽与厂商 CFE 保护状态；uploadinfo.html 走响应头。内核/DTB 读取布局与 0033 完全相同。
           \`rootfs.img\` 是 squashfs（~33 MB）+ 偏移 0x08000000 处内嵌的 **OS 容器**
           （\`vmlinux.lz\` + \`96858.dtb\`，格式同 bootfs 条目链）——所以刷 rootfs 就
           同时换了内核与 DTB。

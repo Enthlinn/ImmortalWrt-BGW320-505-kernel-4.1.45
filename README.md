@@ -27,7 +27,8 @@ artefacts.
 | `hostTools/` | host tools needed to package images (`cmplzma`, …) |
 | `prebuilt/modules/4.1.45-extra.tar.gz` | 181 modules for `/lib/modules/4.1.45/extra` |
 | `prebuilt/vendor-modules/` | untouched vendor 4.1.51 modules that must stay binary |
-| `prebuilt/p2slot-cfe33.img` | 10 MiB **bootfs** base (CFE 0033 + cferam + fallback DTB/kernel slot) |
+| `prebuilt/p2slot-cfe34.img` | 10 MiB **bootfs** base (CFE 0034 + cferam + fallback DTB/kernel slot) |
+| `prebuilt/p2slot-cfe33.img` | 旧 CFE 0033 bootfs 基线（历史备份；当前构建不使用） |
 | `rootfs/` | device overlay, `scripts/build-image.sh`, `prebuilt/`, upstream anchor |
 | `scripts/` | `fetch-toolchain.sh`, `build-kernel.sh`, `mk-vmlinux-lz.py`, `mk-bootfs.py` |
 | `.github/workflows/build.yml` | CI: kernel / rootfs / bootfs / release jobs |
@@ -37,7 +38,7 @@ Three artefacts come out of a full build:
 | 产物 | 大小 | 去处 |
 |---|---|---|
 | `Image` (+ `vmlinux`) | ~8.7 MB | 打包进 bootfs（回退）并内嵌进 rootfs 的 OS 容器 |
-| `bootfs.img` | 10,485,760 B | eMMC `p2`（slot 1）或 `p6`（slot 2）：CFE 0033 + 回退内核/DTB |
+| `bootfs.img` | 10,485,760 B | eMMC `p2`（slot 1）或 `p6`（slot 2）：CFE 0034 + 回退内核/DTB |
 | `rootfs.img` | 201,326,592 B | eMMC `p3`（slot 1）或 `p7`（slot 2）：squashfs + 0x08000000 处内嵌内核+DTB |
 
 ---
@@ -92,7 +93,7 @@ BGW_BASE_SHA256=<那个 tarball 的 sha256> \
 按 `modes.txt` 设权限 → `mksquashfs`（xz, 128K）→ 补齐到 201,326,592 B →
 （给了 `--kernel-lz` 时）在偏移 `0x08000000` 处写入内核+DTB 容器
 （`scripts/mk-os-container.py`，格式同 bootfs 条目链，条目 `vmlinux.lz` +
-`96858.dtb`）。CFE 0033 从 rootfs 分区这个偏移读内核/DTB，所以刷 rootfs 就
+`96858.dtb`）。CFE 0034（0033 起同一布局）从 rootfs 分区这个偏移读内核/DTB，所以刷 rootfs 就
 连内核一起换；旧 rootfs 镜像（该偏移为 0）时 CFE 回退到 bootfs 里的副本。
 `BGW_PROFILE=exact` 时会额外比对 `EXPECTED_MD5`（本地逐字节复现用）；
 `BGW_EXPECT_MD5=""` 可跳过那一项。
@@ -109,7 +110,7 @@ scripts/mk-vmlinux-lz.py --kernel out/Image --out out/vmlinux.lz      # BRCM 20B
 scripts/mk-bootfs.py --kernel-lz out/vmlinux.lz --out out/bootfs.img # 替换 base 里的 vmlinux.lz
 ```
 
-`mk-bootfs.py` 以 `prebuilt/p2slot-cfe33.img`（CFE 0033 基线）为底，**只替换
+`mk-bootfs.py` 以 `prebuilt/p2slot-cfe34.img`（CFE 0034 基线）为底，**只替换
 `vmlinux.lz`**（需要时可用 `--dtb` 换 DTB），其余条目（`cferam.000`、
 `secmfg/secram`、`hashes.*` …）逐字节保留并重算校验，输出仍是 10 MiB 定长。
 bootfs 里的 `vmlinux.lz`/`96858.dtb` 是旧 rootfs 镜像的回退副本。
@@ -118,11 +119,13 @@ bootfs 里的 `vmlinux.lz`/`96858.dtb` 是旧 rootfs 镜像的回退副本。
 重新编码 LZMA 流，md5 随之改变）：
 
 ```
-bootfs.img   f0b317aae35ed64a00f7356c0c7d91f4   10,485,760 B
+bootfs.img   0e6da9f65100777c7a11d0438b28eb33   10,485,760 B
 ```
 
-`prebuilt/p2slot-cfe33.img` 自身 md5 `40b8cd5f46d840a84000dd50d56b28e9`
-（= `work/cfe-0033/out/p2slot-0033.img`，14 条目，cferam.000 = CFE 0033）。
+`prebuilt/p2slot-cfe34.img` 自身 md5 `484b74214c93350e3a8a87c4294aaa5b`
+（= `work/cfe-0033/out/p2slot-0034.img` / `deliverables/CFE-0034/p2slot-0034.img`，14 条目，cferam.000 = CFE 0034，1,655,340 B）。旧 `prebuilt/p2slot-cfe33.img`（md5 `40b8cd5f46d840a84000dd50d56b28e9`）保留作历史备份。
+
+CFE 0034 相对 0033 的改动：`/run.html` 保留命令输出、不再刷 `Waiting for connection`；`upload.cgi`/`parse_post_data` 支持直接上传 192 MiB 裸 rootfs 镜像（精确大小 201,326,592 B、`hsqs`、0x08000000+16 处 `vmlinux.lz`），自动写非活动槽、bump mdata、置 gate `BOOT-ALWAYS` 并重启；`/part.html` 显示当前运行槽并禁用该槽写入；首页新增「下次从槽 1/2 启动」按钮并显示当前槽与厂商 CFE 保护状态；`uploadinfo.html` 走响应头。内核/DTB 读取布局与 0033 相同。
 
 > `bootfs` 里带厂商 CFE 与 cferam 的字节，仅 BGW320-505 机主可用于给本机刷机。
 
@@ -158,14 +161,14 @@ bgw320-505-<ver>/
 板子的 flash 布局（eMMC，A/B 双槽）：
 
 ```
-p1  2 KB    nvram            p6  10 MB   bootfs2   ← slot2 的 CFE 0033 + 回退内核/DTB
+p1  2 KB    nvram            p6  10 MB   bootfs2   ← slot2 的 CFE 0034 + 回退内核/DTB
 p2  10 MB   bootfs1          p7  192 MB  rootfs2   ← slot2 的 squashfs + OS 容器
 p3  192 MB  rootfs1          p8/p9       mdata2（槽序号/committed）
 p4/p5       mdata1           p13 16 MB   gate（下次启动槽）
 p14 3.2 GB  /data（ext4）    p10/p11/p12 wifi/mfg/nvram2
 ```
 
-**CFE 在 bootfs 里**（`p2`/`p6` 各一份，CFE 0033）；**内核和 DTB 在 rootfs 里**
+**CFE 在 bootfs 里**（`p2`/`p6` 各一份，CFE 0034）；**内核和 DTB 在 rootfs 里**
 （`p3`/`p7` 偏移 `0x08000000` 的 OS 容器，rootfs.img 自带），bootfs 里的
 `vmlinux.lz`/`96858.dtb` 只是旧 rootfs 的回退。所以刷 rootfs 就同时换了内核；
 sysupgrade、LuCI 上传、dd 三条路都一致。
@@ -367,7 +370,7 @@ bgw-netmode 1           # 应用模式 1
 ```bash
 md5sum bootfs.img rootfs.img
 # 本地按本 README 构建（liblzma 5.4.x + mksquashfs 4.7.5）应得到：
-# f0b317aae35ed64a00f7356c0c7d91f4  bootfs.img   10,485,760 B  (CFE 0033 基线)
+# 0e6da9f65100777c7a11d0438b28eb33  bootfs.img   10,485,760 B  (CFE 0034 基线)
 # 不带 --kernel-lz（squashfs-only，旧布局）：
 #   26d69426c509c7868266e8dc8eb28895  rootfs.img  201,326,592 B  (exact 配置)
 # 带 --kernel-lz（当前 CI 内核 ecd64247…，自编 base 43aa4c3a…，sanitized）：
